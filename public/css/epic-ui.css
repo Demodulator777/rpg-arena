@@ -1646,18 +1646,18 @@ body.modal-lock #screen-game.active > .game-body::after { opacity: 0.2; }
     justify-content: center;
     width: 46px;
     height: 46px;
-    border-radius: 12px;
-    overflow: hidden;
     flex-shrink: 0;
-    border: 1px solid rgba(212, 175, 55, 0.25);
-    background: rgba(212, 175, 55, 0.06);
     font-size: 1.35rem;
+    background: transparent;
+    border: none;
 }
 .sq-logo img {
     display: block;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
+    background: transparent;
+    border: none;
 }
 
 .sq-header-card { position: relative; overflow: hidden; }
@@ -2159,6 +2159,58 @@ body.modal-lock #screen-game.active > .game-body::after { opacity: 0.2; }
     background:linear-gradient(135deg, rgba(24,52,84,.95), rgba(13,28,48,.97));
     border:1px solid rgba(139,233,253,.32); box-shadow:0 6px 20px rgba(0,0,0,.35), 0 0 18px rgba(94,234,212,.10); }
 .frost-boss-card.hidden { display:none; }
+
+/* Global launcher: keeps the event boss reachable from any tab/overlay. */
+.frost-boss-fab {
+    /* Above mission/travel overlays (10000) and PvP/battle modals (200000),
+       but below game dialogs (310000) and the vacation lock (300000). */
+    position: fixed; left: 18px; bottom: 18px; z-index: 205000;
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 16px 10px 10px; border-radius: 999px;
+    border: 1px solid rgba(139,233,253,.42);
+    background: linear-gradient(135deg, rgba(18,42,66,.97), rgba(8,20,35,.98));
+    color: #eaf9ff; font-family: inherit; text-align: left; cursor: pointer;
+    box-shadow: 0 12px 32px rgba(0,0,0,.45), 0 0 24px rgba(94,234,212,.12);
+    transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+}
+
+/* Keep the event modal above the PvP/battle result modal so opening the boss
+   from the launcher never renders underneath an already-open overlay. */
+#frost-boss-modal { z-index: 206000; }
+.frost-boss-fab:hover {
+    transform: translateY(-2px);
+    border-color: rgba(139,233,253,.7);
+    box-shadow: 0 16px 38px rgba(0,0,0,.5), 0 0 28px rgba(94,234,212,.2);
+}
+.frost-boss-fab.hidden { display: none; }
+.frost-boss-fab-icon {
+    width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 1.35rem; line-height: 1;
+    background: radial-gradient(circle at 30% 25%, rgba(139,233,253,.35), rgba(10,30,50,.9));
+    border: 1px solid rgba(139,233,253,.35);
+    filter: drop-shadow(0 0 8px rgba(139,233,253,.55));
+}
+.frost-boss-fab-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.frost-boss-fab-name {
+    font-size: .82rem; font-weight: 800; letter-spacing: .2px;
+    max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.frost-boss-fab-status { font-size: .65rem; font-weight: 700; color: #8fd7ea; }
+.frost-boss-fab-badge {
+    position: absolute; top: -6px; right: -6px; min-width: 20px; height: 20px;
+    padding: 0 5px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: linear-gradient(180deg, #ffd76a, #f1c40f); color: #1a1200;
+    font-size: .68rem; font-weight: 900; box-shadow: 0 4px 10px rgba(0,0,0,.35);
+}
+@media (max-width: 520px) {
+    .frost-boss-fab { left: 10px; bottom: 10px; padding: 8px 12px 8px 8px; gap: 8px; }
+    .frost-boss-fab-icon { width: 32px; height: 32px; flex-basis: 32px; font-size: 1.15rem; }
+    .frost-boss-fab-name { max-width: 112px; font-size: .75rem; }
+    .frost-boss-fab-status { font-size: .6rem; }
+}
+
 .fb-card-main { display:flex; align-items:center; gap:12px; flex:1 1 220px; min-width:0; }
 .fb-card-icon { width:40px; height:40px; flex:0 0 40px; display:flex; align-items:center; justify-content:center; overflow:hidden;
     border-radius:12px; font-size:1.7rem; line-height:1; filter:drop-shadow(0 0 9px rgba(139,233,253,.65)); }
