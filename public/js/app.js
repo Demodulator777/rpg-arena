@@ -16386,7 +16386,15 @@ const NEWS_FEED = [
         title: { en: 'Celestial Equipment Arrives!', pt: 'Equipamento Celestial Chegou!'},
         short: { en: 'Five new Celestial sets with unique mechanics, elemental damage and powerful set bonuses — available in the Celestial shop.', pt: 'Cinco novos conjuntos Celestiais com mecânicas únicas, dano elemental e bônus de conjunto poderosos — disponíveis na loja do Celestial.'},
         body: { en: 'The Celestial now offers five legendary-quality sets: Sanguine Divinity, Aegis of Eternity, Wrath of the Heavens, Primordial Sovereign and Eternal Requiem. Each grants a unique 5/5 mechanic (vampiric healing, counter prevention, crit damage, elemental allocation and Phoenix resurrection) plus elemental damage, strength, defense, hit and crit bonuses. Equip all 5 pieces to unlock the full power of your chosen set. Visit the Celestial shop to start collecting.', pt: 'O Celestial agora oferece cinco conjuntos de qualidade lendária: Sanguine Divinity, Aegis of Eternity, Wrath of the Heavens, Primordial Sovereign e Eternal Requiem. Cada um concede uma mecânica única em 5/5 (cura vampírica, prevenção de contra-ataques, dano crítico, alocação elemental e ressurreição Fênix) além de dano elemental, força, defesa, acerto e crítico. Equipe todas as 5 peças para desbloquear o poder total do conjunto escolhido. Visite a loja do Celestial para começar a colecionar.'}
-    }
+    },
+    {
+        id: 'news-maintenance-2026-12-04',
+        type: 'announcement',
+        date: '2026-12-04',
+        image: '/images/assets/maintenance.png',
+        title: { en: 'Planned Maintenance — December 4th', pt: 'Manutenção Programada — 4 de Dezembro' },
+        short: { en: 'Scheduled maintenance on December 4th starting at approximately 9 AM CET. The game may experience downtime during this period.', pt: 'Manutenção agendada para 4 de dezembro com início por volta das 9h CET. O jogo poderá apresentar indisponibilidade durante este período.' },
+                body: { en: 'We will be performing planned maintenance on December 4th, starting at approximately 9 AM CET. During this time, the game could experience possible downtime. We do not have an estimated completion time at this moment. Please plan accordingly and thank you for your patience.', pt: 'Realizaremos uma manutenção programada no dia 4 de dezembro, com início por volta das 9h CET. Durante este período, o jogo poderá apresentar possível indisponibilidade. Não temos uma estimativa de conclusão neste momento. Por favor, planeje-se de acordo e agradecemos a sua paciência.' }
 ];
 const NEWS_READ_KEY = 'rpg_read_news_ids';
 function getReadNewsIds() { try { return JSON.parse(localStorage.getItem(NEWS_READ_KEY) || '[]'); } catch { return []; } }
