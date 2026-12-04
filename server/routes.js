@@ -246,9 +246,14 @@ const _missionStartLock = new Set();
 const _upgradeLock = new Set();
 const _weeklyClaimableCountCache = new Map();
 const _missionsTabView = new Map(); // userId → last tab view timestamp
+let _apiLogTableReady = false;
+let _inputActivityTableReady = false;
+const _apiLogCleanupAt = new Map();
+const API_LOG_CLEANUP_INTERVAL_MS = 60_000;
 
 // ── API Log Middleware ──────────────────────────────────────────────
 async function ensureApiLogTable(db) {
+    if (_apiLogTableReady) return;
     await db.execute(`CREATE TABLE IF NOT EXISTS api_log (
                                                              id INTEGER PRIMARY KEY AUTOINCREMENT,
                                                              user_id INTEGER NOT NULL DEFAULT 0,
@@ -261,11 +266,18 @@ async function ensureApiLogTable(db) {
                                                              tab_viewed INTEGER NOT NULL DEFAULT 0,
                                                              created_at INTEGER NOT NULL
                       )`);
+    if (db.driver === 'mysql') {
+        try { await db.execute('CREATE INDEX idx_api_log_char_id ON api_log(char_name(191), id)'); } catch {}
+    } else {
+        try { await db.execute('CREATE INDEX IF NOT EXISTS idx_api_log_char_id ON api_log(char_name, id)'); } catch {}
+    }
+    _apiLogTableReady = true;
 }
 
 // Stores lightweight per-minute "did a human interact" beacons from the client.
 // Only a boolean is recorded (mouse/keyboard/touch seen or not) — no coordinates.
 async function ensureInputActivityTable(db) {
+    if (_inputActivityTableReady) return;
     await db.execute(`CREATE TABLE IF NOT EXISTS input_activity (
                                                                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                                                                     char_id INTEGER NOT NULL DEFAULT 0,
@@ -274,6 +286,7 @@ async function ensureInputActivityTable(db) {
                                                                     created_at INTEGER NOT NULL
                       )`);
     try { await db.execute({ sql: "CREATE INDEX IF NOT EXISTS idx_input_activity_created ON input_activity(created_at)", args: [] }); } catch {}
+    _inputActivityTableReady = true;
 }
 
 async function ensureFlaggedTable(db) {
@@ -361,11 +374,14 @@ router.use(async (req, res, next) => {
                 args: [userId, username, charName, req.method, path, res.statusCode, bodyStr, tabViewed, now]
             });
             // Maintain 500 most recent entries per character (circular buffer)
-            if (charName && result.lastInsertRowid) {
+            const nowMs = Date.now();
+            const lastCleanup = _apiLogCleanupAt.get(charName) || 0;
+            if (charName && result.lastInsertRowid && nowMs - lastCleanup >= API_LOG_CLEANUP_INTERVAL_MS) {
+                _apiLogCleanupAt.set(charName, nowMs);
                 try {
                     await db.execute({
-                        sql: `DELETE FROM api_log WHERE char_name = ? AND id NOT IN (
-                            SELECT id FROM (
+                        sql: `DELETE FROM api_log WHERE char_name = ? AND id < (
+                            SELECT MIN(id) FROM (
                                 SELECT id FROM api_log WHERE char_name = ? ORDER BY id DESC LIMIT 500
                             ) AS keep_rows
                         )`,
