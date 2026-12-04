@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="/css/style.css?v=2026-11-27-modal-close-square"/>
     <link rel="stylesheet" href="/css/tournaments.css?v=2026-08-22-hist-align"/>
     <link rel="stylesheet" id="dungeon-css" href="/css/dungeon.css?v=2026-09-25-dir-pad"/>
-    <link rel="stylesheet" href="/css/epic-ui.css?v=2026-11-27-frostbite-boss-art"/>
+    <link rel="stylesheet" href="/css/epic-ui.css?v=2026-12-04-event-boss-overlay"/>
     <style>
         html, body { margin: 0; padding: 0; background: #070b10; }
         #app { display: none; }
@@ -812,6 +812,11 @@
         <!-- -- GAME MESSAGES --------------------------------------------------- -->
         <div id="game-messages" class="game-messages"></div>
 
+        <!-- -- GLOBAL EVENT BOSS LAUNCHER -------------------------------------- -->
+        <!-- Always-visible entry point so the event boss is reachable during
+             missions, travel, and PvP, not only from the Missions tab. -->
+        <button id="frost-boss-fab" class="frost-boss-fab hidden" type="button" data-action="openFrostBoss" aria-label="Open event boss"></button>
+
         <!-- -- GAME BODY ------------------------------------------------------- -->
         <div class="game-body">
 
@@ -1400,7 +1405,7 @@
 
 <script src="/asset-manifest.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
-    <script src="/js/app.js?v=2026-11-28-honor-earned-ladder"></script>
+    <script src="/js/app.js?v=2026-12-04-christmas-boss-fab"></script>
     <script src="/js/snowflakes.js"></script>
     <script src="/js/ring-fx.js?v=2026-09-10-ring-arc-band"></script>
     <script src="/js/skills-tree.js?v=2026-10-29-shadow-step-keyfix"></script>
