@@ -6875,6 +6875,14 @@ function frostBossEndDate(st) {
     } catch { return d.toISOString().slice(0, 10); }
 }
 
+function frostBossStartDate(st) {
+    if (!st || !st.startsAt) return 'Dec 24';
+    const d = new Date(Number(st.startsAt) * 1000);
+    try {
+        return d.toLocaleDateString(CURRENT_LANG === 'pt' ? 'pt-BR' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+    } catch { return d.toISOString().slice(0, 10); }
+}
+
 function frostBossReadyText(sec) {
     const s = Math.max(0, Math.floor(sec));
     const h = Math.floor(s / 3600);
@@ -6902,12 +6910,12 @@ function renderFrostBossCard() {
     const st = _frostBossState;
     const cd = st ? frostBossCooldownRemaining(st) : 0;
     const claimable = Number(st?.claimableCount || 0);
-    const eventLive = !!st && !st.ended;
-    // The global launcher stays visible for the whole event so the boss is
-    // reachable during missions, travel, or PvP. The in-tab card appears once
-    // the set unlocks (or when ended rewards are still unclaimed).
-    const fabVisible = !!st && (eventLive || claimable > 0);
-    const cardVisible = !!st && (st.unlocked || (st.ended && claimable > 0));
+    const eventLive = !!st && !!st.started && !st.ended;
+    // The boss has a hard December 24 launch. Before it starts, neither the
+    // global launcher nor the Missions card is shown. After the event ends,
+    // unclaimed rewards keep the launcher reachable.
+    const fabVisible = !!st && (eventLive || (!!st.started && claimable > 0));
+    const cardVisible = !!st && !!st.started && (st.unlocked || (st.ended && claimable > 0));
 
     if (fab) {
         fab.classList.toggle('hidden', !fabVisible);
@@ -6965,6 +6973,15 @@ function renderFrostBossBody() {
 
     if (!st) {
         body.innerHTML = `<div class="fb-note">${_pt('Carregando…', 'Loading…')}</div>`;
+        return;
+    }
+    if (!st.started) {
+        body.innerHTML = `
+            <div class="fb-locked">
+                <div style="font-size:2rem;margin-bottom:6px">\u2744\uFE0F</div>
+                <div>${_pt('O Frostbite Colossus chega em 24 de dezembro.', 'The Frostbite Colossus arrives on December 24.')}</div>
+                <div class="fb-note" style="margin-top:6px">${_pt('O evento comeca em', 'Event starts')} ${frostBossStartDate(st)}</div>
+            </div>`;
         return;
     }
     if (!st.unlocked) {
@@ -7058,6 +7075,7 @@ function updateFrostBossCooldownUI() {
 function openFrostBoss() {
     const modal = document.getElementById('frost-boss-modal');
     if (!modal) return;
+    if (_frostBossState && !_frostBossState.started) return;
     _frostBossLast = null;
     _frostBossFlash = '';
     modal.classList.remove('hidden');
@@ -7076,7 +7094,7 @@ window.closeFrostBoss = closeFrostBoss;
 async function fightFrostBoss() {
     if (_frostBossBusy) return;
     const st = _frostBossState;
-    if (!st || !st.unlocked || st.ended) return;
+    if (!st || !st.started || !st.unlocked || st.ended) return;
     if (frostBossCooldownRemaining(st) > 0) { updateFrostBossCooldownUI(); return; }
 
     _frostBossBusy = true;
