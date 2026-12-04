@@ -310,6 +310,49 @@ async function loadSchema(db) {
     for (const index of table.indexes) for (const column of index.columns) indexedColumns.add(column);
     for (const fk of table.foreignKeys) indexedColumns.add(fk.from);
 
+    const numericColumns = table.columns.filter((column) =>
+      /INT|REAL|FLOA|DOUB|DEC|NUM|BOOL/i.test(column.type)
+    );
+    if (numericColumns.length) {
+      const checks = [];
+      numericColumns.forEach((column, index) => {
+        const columnSql = sqliteQuoteId(column.name);
+        checks.push(`SUM(CASE WHEN typeof(${columnSql}) = 'text' THEN 1 ELSE 0 END) AS text_count_${index}`);
+        checks.push(`SUM(CASE WHEN typeof(${columnSql}) = 'text' AND TRIM(${columnSql}) <> '' THEN 1 ELSE 0 END) AS nonempty_text_count_${index}`);
+        checks.push(`MAX(CASE WHEN typeof(${columnSql}) = 'text' AND TRIM(${columnSql}) <> '' THEN LENGTH(${columnSql}) ELSE 0 END) AS nonempty_text_len_${index}`);
+      });
+      const row = (await db.execute(
+        `SELECT ${checks.join(', ')} FROM ${sqliteQuoteId(table.name)}`
+      )).rows[0];
+      numericColumns.forEach((column, index) => {
+        const textCount = Number(row[`text_count_${index}`] || 0);
+        const nonEmptyTextCount = Number(row[`nonempty_text_count_${index}`] || 0);
+        if (!textCount) return;
+        column.coerceEmptyText = textCount > nonEmptyTextCount;
+        const defaultValue = String(column.defaultValue === null || column.defaultValue === undefined
+          ? ''
+          : column.defaultValue).trim();
+        column.emptyTextValue = column.notNull || column.pkOrder > 0 || defaultValue === '0' ? 0 : null;
+        if (!nonEmptyTextCount) {
+          schema.warnings.push(
+            `${table.name}.${column.name}: ${textCount} empty text value(s) in ${column.type} column; converting to ${column.emptyTextValue === null ? 'NULL' : '0'}`
+          );
+          return;
+        }
+        column.forceText = true;
+        column.textMaxLength = Number(row[`nonempty_text_len_${index}`] || 0);
+        schema.warnings.push(
+          `${table.name}.${column.name}: ${nonEmptyTextCount} non-empty text value(s) in ${column.type} column; using text in MySQL`
+        );
+        if (indexedColumns.has(column.name)) {
+          if (column.textMaxLength > 768) {
+            fail(`${table.name}.${column.name} is indexed text longer than 768 characters; shorten it first`);
+          }
+          table.textKeyLengths.set(column.name, Math.max(191, column.textMaxLength));
+        }
+      });
+    }
+
     for (const column of table.columns) {
       if (!indexedColumns.has(column.name) || !/TEXT|CHAR|CLOB/i.test(column.type)) continue;
       const maxRow = (await db.execute(
@@ -327,8 +370,8 @@ async function loadSchema(db) {
       for (const columnName of index.columns) {
         const column = table.columns.find((candidate) => candidate.name === columnName);
         if (!column) continue;
-        if (/TEXT|CHAR|CLOB/i.test(column.type)) {
-          bytes += (table.textKeyLengths.get(columnName) || 191) * 4;
+        if (column.forceText || /TEXT|CHAR|CLOB/i.test(column.type)) {
+          bytes += (table.textKeyLengths.get(columnName) || column.textMaxLength || 191) * 4;
         } else if (/INT/i.test(column.type)) {
           bytes += 8;
         } else {
@@ -350,13 +393,21 @@ async function loadSchema(db) {
   return schema;
 }
 
+function mixedTextColumnType(table, column, isKey) {
+  const maxLength = Math.max(191, table.textKeyLengths.get(column.name) || column.textMaxLength || 0);
+  if (isKey) return `VARCHAR(${maxLength})`;
+  return maxLength > 1024 ? 'LONGTEXT' : `VARCHAR(${maxLength})`;
+}
+
 function mysqlColumnType(table, column) {
   const raw = column.type.toUpperCase();
   const isKey = table.textKeyLengths.has(column.name) ||
     table.pkColumns.includes(column.name) ||
     table.indexes.some((index) => index.columns.includes(column.name)) ||
     table.foreignKeys.some((fk) => fk.from === column.name);
-  if (/INT/i.test(raw)) return 'BIGINT';
+  if (/INT/i.test(raw)) {
+    return column.forceText ? mixedTextColumnType(table, column, isKey) : 'BIGINT';
+  }
   if (/TEXT|CHAR|CLOB/i.test(raw)) {
     return isKey ? `VARCHAR(${table.textKeyLengths.get(column.name) || 191})` : 'LONGTEXT';
   }
@@ -364,10 +415,16 @@ function mysqlColumnType(table, column) {
     if (isKey) fail(`${table.name}.${column.name}: indexed BLOB is not supported`);
     return 'LONGBLOB';
   }
-  if (/REAL|FLOA|DOUB/i.test(raw)) return 'DOUBLE';
+  if (/REAL|FLOA|DOUB/i.test(raw)) {
+    return column.forceText ? mixedTextColumnType(table, column, isKey) : 'DOUBLE';
+  }
   if (/DATE|TIME/i.test(raw)) return 'DATETIME';
-  if (/BOOL/i.test(raw)) return 'TINYINT(1)';
-  if (/DEC|NUM/i.test(raw)) return 'DECIMAL(30,10)';
+  if (/BOOL/i.test(raw)) {
+    return column.forceText ? mixedTextColumnType(table, column, isKey) : 'TINYINT(1)';
+  }
+  if (/DEC|NUM/i.test(raw)) {
+    return column.forceText ? mixedTextColumnType(table, column, isKey) : 'DECIMAL(30,10)';
+  }
   return 'LONGTEXT';
 }
 
@@ -473,6 +530,18 @@ function buildForeignKeys(table, schema, usedNames) {
     );
     if (targetColumns.some((column) => !column)) {
       schema.warnings.push(`${table.name}: FK ${id} has no resolvable target column`);
+      continue;
+    }
+    const typeMismatch = parts.some((part, index) => {
+      const sourceColumn = table.columns.find((column) => column.name === part.from);
+      const targetColumn = target.columns.find((column) => column.name === targetColumns[index]);
+      if (!sourceColumn || !targetColumn) return false;
+      return mysqlColumnType(table, sourceColumn) !== mysqlColumnType(target, targetColumn);
+    });
+    if (typeMismatch) {
+      schema.warnings.push(
+        `${table.name}: FK ${id} skipped because a referenced column changed between numeric and text types`
+      );
       continue;
     }
     const constraint = mysqlIdentifier(
@@ -648,6 +717,9 @@ function normalizeValue(value, column) {
   if (value === undefined) return null;
   if (typeof value === 'bigint') return value.toString();
   if (value instanceof Date) return value.toISOString().slice(0, 19).replace('T', ' ');
+  if (column && column.coerceEmptyText && typeof value === 'string' && value.trim() === '') {
+    return column.emptyTextValue === undefined ? null : column.emptyTextValue;
+  }
   if (column && /DATE|TIME/i.test(String(column.type || '')) && typeof value === 'string') {
     const text = value.trim();
     if (!text) return null;
