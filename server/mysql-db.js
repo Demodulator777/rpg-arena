@@ -15,6 +15,18 @@ function parseBoolean(value, defaultValue = false) {
   return /^(1|true|yes|on)$/i.test(String(value));
 }
 
+function castNumericIdFields(field, next) {
+  if (!field || !/(^|_)id$/i.test(String(field.name || ''))) return next();
+  if (!['VAR_STRING', 'STRING', 'BLOB'].includes(field.type)) return next();
+  const value = field.string();
+  if (value === null) return null;
+  if (/^-?(?:0|[1-9]\d*)$/.test(value)) {
+    const numeric = Number(value);
+    if (Number.isSafeInteger(numeric)) return numeric;
+  }
+  return value;
+}
+
 function buildConfig() {
   const config = {
     host: process.env.MYSQL_HOST || '127.0.0.1',
@@ -25,6 +37,7 @@ function buildConfig() {
     charset: 'utf8mb4',
     timezone: 'Z',
     dateStrings: true,
+    typeCast: castNumericIdFields,
     supportBigNumbers: true,
     bigNumberStrings: false,
     decimalNumbers: true,
@@ -282,6 +295,16 @@ function translateAutoincrement(sql) {
     .replace(/\bAUTOINCREMENT\b/gi, 'AUTO_INCREMENT');
 }
 
+function translateCastTypes(sql) {
+  let out = sql;
+  out = out.replace(/\bCAST\s*\(([\s\S]*?)\s+AS\s+INTEGER\s*\)/gi, 'CAST($1 AS SIGNED)');
+  out = out.replace(/\bCAST\s*\(([\s\S]*?)\s+AS\s+INT\s*\)/gi, 'CAST($1 AS SIGNED)');
+  out = out.replace(/\bCAST\s*\(([\s\S]*?)\s+AS\s+REAL\s*\)/gi, 'CAST($1 AS DECIMAL(30,10))');
+  out = out.replace(/\bCAST\s*\(([\s\S]*?)\s+AS\s+(?:BOOLEAN|BOOL)\s*\)/gi, 'CAST($1 AS SIGNED)');
+  out = out.replace(/\bCAST\s*\(([\s\S]*?)\s+AS\s+(?:TEXT|STRING)\s*\)/gi, 'CAST($1 AS CHAR)');
+  return out;
+}
+
 function parenthesizeTextDefaults(sql) {
   const pattern = new RegExp(
     `\\b(${TEXT_DEFAULT_TYPES})\\b((?:(?:'(?:''|[^'])*')|[^,'])*?)\\bDEFAULT\\s+('(?:''|[^'])*'|[-+]?\\d+(?:\\.\\d+)?|CURRENT_TIMESTAMP(?:\\s*\\(\\s*\\d*\\s*\\))?|TRUE|FALSE)`,
@@ -365,6 +388,7 @@ function translateSql(sql) {
   out = translateDateFunctions(out);
   out = translateJsonExtract(out);
   out = translateScalarMinMax(out);
+  out = translateCastTypes(out);
   out = translateUpserts(out);
   out = translateAutoincrement(out);
 
