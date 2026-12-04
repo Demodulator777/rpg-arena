@@ -16395,7 +16395,8 @@ const NEWS_FEED = [
         title: { en: 'Planned Maintenance — December 4th', pt: 'Manutenção Programada — 4 de Dezembro' },
         short: { en: 'Scheduled maintenance on December 4th starting at approximately 9 AM CET. The game may experience downtime during this period.', pt: 'Manutenção agendada para 4 de dezembro com início por volta das 9h CET. O jogo poderá apresentar indisponibilidade durante este período.' },
                 body: { en: 'We will be performing planned maintenance on December 4th, starting at approximately 9 AM CET. During this time, the game could experience possible downtime. We do not have an estimated completion time at this moment. Please plan accordingly and thank you for your patience.', pt: 'Realizaremos uma manutenção programada no dia 4 de dezembro, com início por volta das 9h CET. Durante este período, o jogo poderá apresentar possível indisponibilidade. Não temos uma estimativa de conclusão neste momento. Por favor, planeje-se de acordo e agradecemos a sua paciência.' }
-];
+    }
+        ];
 const NEWS_READ_KEY = 'rpg_read_news_ids';
 function getReadNewsIds() { try { return JSON.parse(localStorage.getItem(NEWS_READ_KEY) || '[]'); } catch { return []; } }
 function setReadNewsIds(ids) { try { localStorage.setItem(NEWS_READ_KEY, JSON.stringify(Array.from(new Set(ids)))); } catch {} }
