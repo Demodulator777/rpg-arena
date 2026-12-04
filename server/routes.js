@@ -45,6 +45,20 @@ function safeImageExt(filename) {
     return ALLOWED_IMAGE_EXTS.includes(ext) ? ext : '.png';
 }
 
+// Detect the real extension from magic bytes (preserves transparency: a PNG uploaded
+// with a .jpg filename must still be saved as .png, otherwise the browser treats it
+// as JPEG and drops the alpha channel).
+function detectImageExt(filePath) {
+    let buf;
+    try { buf = fs.readFileSync(filePath); } catch { return null; }
+    if (!buf || buf.length < 12) return null;
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+    if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return '.webp';
+    if (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a') return '.gif';
+    return null;
+}
+
 // Verify a file on disk is a real image via magic bytes (MIME type is client-spoofable).
 function isRealImageFile(filePath) {
     let buf;
@@ -350,7 +364,11 @@ router.use(async (req, res, next) => {
             if (charName && result.lastInsertRowid) {
                 try {
                     await db.execute({
-                        sql: `DELETE FROM api_log WHERE char_name = ? AND id NOT IN (SELECT id FROM api_log WHERE char_name = ? ORDER BY id DESC LIMIT 500)`,
+                        sql: `DELETE FROM api_log WHERE char_name = ? AND id NOT IN (
+                            SELECT id FROM (
+                                SELECT id FROM api_log WHERE char_name = ? ORDER BY id DESC LIMIT 500
+                            ) AS keep_rows
+                        )`,
                         args: [charName, charName]
                     });
                 } catch {}
@@ -5839,7 +5857,7 @@ async function buildAchievementMetricSnapshot(db, char) {
                      FROM messages WHERE body LIKE 'BATTLE_REPORT:%'
                                      AND json_extract(substr(body, 15), '$.type') = 'mission'
                                      AND receiver_id = ? AND sent_at >= ?
-                 )
+                 ) AS weekly_damage_rows
         `, [char.id, weekStart, char.id, weekStart]),
         dbGet(db, 'SELECT COALESCE(SUM(damage_dealt), 0) AS total FROM war_performance WHERE char_id = ?', [char.id]),
         dbGet(db, 'SELECT COALESCE(SUM(CASE WHEN delta > 0 THEN delta ELSE 0 END), 0) AS earned FROM honor_changes WHERE char_id = ?', [char.id]),
@@ -12278,8 +12296,8 @@ router.get('/squads/me', auth, async (req, res) => {
         const squad = await dbGet(db, 'SELECT id, name, invite_code, logo, owner_char_id, created_at, squad_tag, role_labels, description FROM squads WHERE id=?', [membership.squad_id]);
         const customRoles = await getSquadRoleHelpers(db, membership.squad_id);
         const members = await dbAll(db, `SELECT c.id, c.name, c.class, c.level, c.total_gold_earned, sm.role,
-                                                COALESCE((SELECT SUM(gold) FROM (SELECT gold FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gold FROM squad_donations WHERE char_id=c.id AND squad_id=?)),0) AS gold_donated,
-                                                COALESCE((SELECT SUM(gems) FROM (SELECT gems FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gems FROM squad_donations WHERE char_id=c.id AND squad_id=?)),0) AS gems_donated,
+                                                COALESCE((SELECT SUM(gold) FROM (SELECT gold FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gold FROM squad_donations WHERE char_id=c.id AND squad_id=?) AS base_gold_donations),0) AS gold_donated,
+                                                COALESCE((SELECT SUM(gems) FROM (SELECT gems FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gems FROM squad_donations WHERE char_id=c.id AND squad_id=?) AS base_gem_donations),0) AS gems_donated,
                                                 c.last_online_at
                                          FROM squad_members sm JOIN characters c ON c.id = sm.char_id
                                          WHERE sm.squad_id=? ORDER BY
@@ -12900,7 +12918,9 @@ router.post('/squads/logo', auth, uploadLimiter, (req, res) => {
 
             // Canonical single filename per squad: a re-upload overwrites the same file,
             // so stored references (hall of fame, leaderboards) never point at a deleted file.
-            const ext = safeImageExt(req.file.originalname);
+            // Derive the extension from the file's actual magic bytes so a transparent PNG
+            // uploaded under a .jpg name is still stored/served as PNG (alpha preserved).
+            const ext = detectImageExt(req.file.path) || safeImageExt(req.file.originalname);
             const canName = `squad-${membership.squad_id}${ext}`;
             const canPath = path.join(SQUAD_IMG_DIR, canName);
             for (const f of fs.readdirSync(SQUAD_IMG_DIR)) {
@@ -13301,8 +13321,8 @@ router.get('/squads/:squadId', auth, async (req, res) => {
         const squad = await dbGet(db, 'SELECT id, name, invite_code, logo, squad_tag, role_labels, description FROM squads WHERE id=?', [squadId]);
         if (!squad) return res.status(404).json({ error: 'Squad not found.' });
         const members = await dbAll(db, `SELECT c.id, c.name, c.level, c.class, c.total_gold_earned, sm.role,
-                                                COALESCE((SELECT SUM(gold) FROM (SELECT gold FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gold FROM squad_donations WHERE char_id=c.id AND squad_id=?)),0) AS gold_donated,
-                                                COALESCE((SELECT SUM(gems) FROM (SELECT gems FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gems FROM squad_donations WHERE char_id=c.id AND squad_id=?)),0) AS gems_donated
+                                                COALESCE((SELECT SUM(gold) FROM (SELECT gold FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gold FROM squad_donations WHERE char_id=c.id AND squad_id=?) AS base_gold_donations),0) AS gold_donated,
+                                                COALESCE((SELECT SUM(gems) FROM (SELECT gems FROM squad_base_donations WHERE char_id=c.id AND squad_id=? UNION ALL SELECT gems FROM squad_donations WHERE char_id=c.id AND squad_id=?) AS base_gem_donations),0) AS gems_donated
                                          FROM squad_members sm JOIN characters c ON c.id = sm.char_id WHERE sm.squad_id=? ORDER BY
                                                                  CASE sm.role
                                                                      WHEN 'leader' THEN 1
@@ -17956,7 +17976,7 @@ async function weeklyBattleRows(db, weekStart, weekEnd) {
                    AND json_extract(substr(body, 15), '$.type') = 'mission'
                    AND sent_at >= ? AND sent_at < ?
                  GROUP BY receiver_id
-             )
+              ) AS weekly_battle_rows
         GROUP BY char_id
     `, [weekStart, weekEnd, weekStart, weekEnd, weekStart, weekEnd]);
 }
@@ -18637,7 +18657,7 @@ router.post('/chat/send', auth, async (req, res) => {
         }
 
         const createdAt = Math.floor(Date.now() / 1000);
-        await dbRun(
+        const insertResult = await dbRun(
             db,
             `INSERT INTO chat_messages
              (sender_user_id, sender_char_id, sender_name, recipient_char_id, recipient_name, message_text, created_at, squad_id)
@@ -18654,7 +18674,7 @@ router.post('/chat/send', auth, async (req, res) => {
             ]
         );
 
-        const inserted = await dbGet(db, 'SELECT * FROM chat_messages WHERE id = last_insert_rowid()');
+        const inserted = await dbGet(db, 'SELECT * FROM chat_messages WHERE id = ?', [insertResult.lastInsertRowid]);
         res.json({
             success: true,
             message: serializeChatMessage(inserted, sender.id)
@@ -20376,6 +20396,92 @@ router.get('/admin/bots/logs', auth, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── bot3 (PvP-only bots) in-process integration ────────────────────────────
+// bot3 is required as a module (does NOT start its own HTTP panel).
+const _bot3 = require('./bot3');
+
+async function _bot3EnsureSessions() {
+    try { await _bot3.loadAllSessions(); } catch (e) { /* ignore */ }
+}
+
+router.get('/admin/bots/v3/accounts', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    await _bot3EnsureSessions();
+    const out = [];
+    for (const [username, s] of _bot3.sessions) {
+        out.push({ username, error: s.error || null, characters: s.characters || [] });
+    }
+    res.json(out);
+});
+
+router.post('/admin/bots/v3/accounts', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    const { username, password } = req.body || {};
+    if (!username || !password) return res.status(400).json({ error: 'username and password required' });
+    // persist to accounts file
+    const fs = require('fs');
+    const path = require('path');
+    const file = path.join(__dirname, '.bot3_accounts.json');
+    let rows = [];
+    try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { rows = []; }
+    if (!Array.isArray(rows)) rows = [];
+    const idx = rows.findIndex((r) => r && r.username === username);
+    if (idx >= 0) rows[idx] = { username, password };
+    else rows.push({ username, password });
+    fs.writeFileSync(file, JSON.stringify(rows, null, 2));
+    await _bot3.loadSession({ username, password });
+    res.json({ success: true });
+});
+
+router.delete('/admin/bots/v3/accounts/:username', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    const username = req.params.username;
+    const fs = require('fs');
+    const path = require('path');
+    const file = path.join(__dirname, '.bot3_accounts.json');
+    let rows = [];
+    try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { rows = []; }
+    rows = (Array.isArray(rows) ? rows : []).filter((r) => r && r.username !== username);
+    fs.writeFileSync(file, JSON.stringify(rows, null, 2));
+    _bot3.sessions.delete(username);
+    res.json({ success: true });
+});
+
+router.get('/admin/bots/v3/running', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    const out = [];
+    for (const [charId, bot] of _bot3.RUNNING) {
+        out.push(bot.summary());
+    }
+    res.json(out);
+});
+
+router.post('/admin/bots/v3/start', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    const { charId } = req.body || {};
+    const id = Number(charId);
+    if (!id) return res.status(400).json({ error: 'charId required' });
+    const r = await _bot3.startBot(id);
+    res.json(r);
+});
+
+router.post('/admin/bots/v3/stop', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    const { charId } = req.body || {};
+    const id = Number(charId);
+    if (!id) return res.status(400).json({ error: 'charId required' });
+    const ok = _bot3.stopBot(id);
+    res.json({ success: ok });
+});
+
+router.get('/admin/bots/v3/logs', auth, async (req, res) => {
+    if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
+    res.json({ logs: _bot3.LOG.slice(-200) });
+});
+
+// expose loader for use by other modules
+_bot3.loadAllSessions = _bot3.loadAllSessions || (async () => {});
+
 router.post('/admin/bots/logs/clear', auth, async (req, res) => {
     if (!req.user.isAdmin) return res.status(403).json({ error: 'Admin required' });
     try {
@@ -20449,7 +20555,7 @@ async function computeWeeklyLeaderboard(db) {
                              FROM messages WHERE body LIKE 'BATTLE_REPORT:%'
                                              AND json_extract(substr(body, 15), '$.type') = 'mission'
                                              AND sent_at >= ? AND sent_at < ?
-                         ) GROUP BY char_id ORDER BY total_dmg DESC
+                         ) AS weekly_damage_rows GROUP BY char_id ORDER BY total_dmg DESC
                 `, params);
                 // The mission logs (messages) for a past week may already be purged after 14
                 // days of retention. Fall back to the permanent character_weekly_performance
@@ -20526,7 +20632,7 @@ async function computeWeeklyLeaderboard(db) {
                              FROM messages WHERE body LIKE 'BATTLE_REPORT:%'
                                              AND json_extract(substr(body, 15), '$.type') = 'mission'
                                              AND sent_at >= ? AND sent_at < ?
-                         ) GROUP BY char_id HAVING total_wins > 0 ORDER BY total_wins DESC
+                         ) AS weekly_win_rows GROUP BY char_id HAVING total_wins > 0 ORDER BY total_wins DESC
                 `, params);
                 // Fall back to the permanent character_weekly_performance snapshot if the past
                 // week's mission logs have already been purged.
@@ -21016,7 +21122,7 @@ router.post('/admin/weekly-squad-recompute', auth, async (req, res) => {
                                                            UNION ALL
                                                            SELECT receiver_id AS char_id, COALESCE(json_extract(substr(body, 15), '$.totalDmgDealt'), 0) AS dmg FROM messages
                                                            WHERE body LIKE 'BATTLE_REPORT:%' AND json_extract(substr(body, 15), '$.type') = 'mission' AND sent_at >= ? AND sent_at < ?
-                                                       ) GROUP BY char_id ORDER BY total_dmg DESC
+                                                       ) AS weekly_damage_rows GROUP BY char_id ORDER BY total_dmg DESC
         `, params);
         const winRows = await dbAll(db, `
             SELECT char_id, SUM(is_win) AS total_wins FROM (
@@ -21026,7 +21132,7 @@ router.post('/admin/weekly-squad-recompute', auth, async (req, res) => {
                                                                UNION ALL
                                                                SELECT receiver_id AS char_id, CASE WHEN json_extract(substr(body, 15), '$.won') = 1 THEN 1 ELSE 0 END AS is_win FROM messages
                                                                WHERE body LIKE 'BATTLE_REPORT:%' AND json_extract(substr(body, 15), '$.type') = 'mission' AND sent_at >= ? AND sent_at < ?
-                                                           ) GROUP BY char_id HAVING total_wins > 0 ORDER BY total_wins DESC
+                                                           ) AS weekly_win_rows GROUP BY char_id HAVING total_wins > 0 ORDER BY total_wins DESC
         `, params);
 
         const squadWeekly = await computeSquadWeeklyWinners(db, dmgRows, winRows);
@@ -24046,10 +24152,10 @@ router.post('/dungeon/guild/raid-gear/exchange', auth, async (req, res) => {
         // Atomic raid token deduction
         const cost = RAID_TOKENS_PER_ITEM;
         const deduct = await db.execute({
-            sql: `UPDATE characters SET raid_tokens = raid_tokens - ? WHERE id = ? AND COALESCE(raid_tokens, 0) >= ? RETURNING raid_tokens`,
+            sql: `UPDATE characters SET raid_tokens = raid_tokens - ? WHERE id = ? AND COALESCE(raid_tokens, 0) >= ?`,
             args: [cost, char.id, cost]
         });
-        if (!deduct?.rows || deduct.rows.length === 0) {
+        if (!deduct?.rowsAffected) {
             return res.status(400).json({ error: `Need ${cost} raid tokens` });
         }
 
@@ -24093,10 +24199,10 @@ router.post('/dungeon/guild/exchange', auth, async (req, res) => {
             const cost = Number(exchange.cost.dungeonGold || 0);
             if (cost <= 0) return res.status(400).json({ error: 'Invalid exchange cost' });
             const deduct = await db.execute({
-                sql: `UPDATE characters SET dungeon_gold = dungeon_gold - ? WHERE id = ? AND COALESCE(dungeon_gold, 0) >= ? RETURNING dungeon_gold`,
+                sql: `UPDATE characters SET dungeon_gold = dungeon_gold - ? WHERE id = ? AND COALESCE(dungeon_gold, 0) >= ?`,
                 args: [cost, char.id, cost]
             });
-            if (!deduct?.rows || deduct.rows.length === 0) {
+            if (!deduct?.rowsAffected) {
                 return res.status(400).json({ error: `Need ${cost} dungeon gold` });
             }
         }
@@ -24234,10 +24340,10 @@ router.post('/dungeon/guild/exchange-all', auth, async (req, res) => {
                 const cost = Number(exchange.cost.dungeonGold || 0);
                 if (cost <= 0) break;
                 const deduct = await db.execute({
-                    sql: `UPDATE characters SET dungeon_gold = dungeon_gold - ? WHERE id = ? AND COALESCE(dungeon_gold, 0) >= ? RETURNING dungeon_gold`,
+                    sql: `UPDATE characters SET dungeon_gold = dungeon_gold - ? WHERE id = ? AND COALESCE(dungeon_gold, 0) >= ?`,
                     args: [cost, char.id, cost]
                 });
-                if (!deduct?.rows || deduct.rows.length === 0) break;
+                if (!deduct?.rowsAffected) break;
             }
 
             // Tier material cost (swap exchanges)
@@ -26938,7 +27044,7 @@ async function backfillWeeklyPerformance() {
                      SELECT defender_id AS char_id, COALESCE(total_dmg_taken,0) AS dmg,
                             CASE WHEN COALESCE(winner_id,0)=defender_id THEN 1 ELSE 0 END AS wins, 1 AS bats
                      FROM battles WHERE defender_id>0 AND fought_at >= ? AND fought_at < ?
-                 ) GROUP BY char_id
+                 ) AS weekly_battle_rows GROUP BY char_id
         `, [weekStart, now, weekStart, now]);
         for (const r of battleRows) {
             const cid = Number(r.char_id);
