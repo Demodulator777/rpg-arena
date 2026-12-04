@@ -27385,9 +27385,10 @@ const CHRISTMAS_BOSS = {
     guaranteedPoints: 100,
     goldBase: 1500,
     goldPerLevel: 60,
-    // Event window: the Christmas season runs October 1 → January 13 (UTC), so
-    // the boss is gone from January 14 until the next season.
-    seasonStartMonth: 9, // October
+    // Event window: the Christmas boss goes live on December 24 (UTC) and
+    // disappears at the start of January 14 (UTC).
+    seasonStartMonth: 11, // December
+    seasonStartDay: 24,
     endMonth: 0,         // January
     endDay: 14,          // exclusive boundary
     // 1,000 pts → 10,000 gold + 10 gems … 10,000 pts → 100,000 gold + 100 gems.
@@ -27400,14 +27401,30 @@ const CHRISTMAS_BOSS = {
     })(),
 };
 
-// Unix timestamp the boss disappears (start of January 14, UTC). The season
-// starts in October, so Oct-Dec points at next January's boundary while Jan-Sep
-// points at this year's (already passed → the boss stays gone until October).
-function christmasBossEndsAt() {
-    const d = new Date(Date.now());
+// A Christmas season starts on December 24 and ends on January 14. December
+// belongs to the season starting that year; January-November belongs to the
+// season that started the previous December (live in January, ended Feb-Nov).
+function christmasBossSeasonYear() {
+    const d = new Date();
     const year = d.getUTCFullYear();
-    const endYear = d.getUTCMonth() >= CHRISTMAS_BOSS.seasonStartMonth ? year + 1 : year;
-    return Math.floor(Date.UTC(endYear, CHRISTMAS_BOSS.endMonth, CHRISTMAS_BOSS.endDay) / 1000);
+    return d.getUTCMonth() === CHRISTMAS_BOSS.seasonStartMonth ? year : year - 1;
+}
+
+function christmasBossStartsAt() {
+    return Math.floor(Date.UTC(
+        christmasBossSeasonYear(),
+        CHRISTMAS_BOSS.seasonStartMonth,
+        CHRISTMAS_BOSS.seasonStartDay
+    ) / 1000);
+}
+
+// Unix timestamp the boss disappears (start of January 14, UTC).
+function christmasBossEndsAt() {
+    return Math.floor(Date.UTC(
+        christmasBossSeasonYear() + 1,
+        CHRISTMAS_BOSS.endMonth,
+        CHRISTMAS_BOSS.endDay
+    ) / 1000);
 }
 
 // The boss is scaled off the player's own fighter so the fight stays fair at
@@ -27462,6 +27479,8 @@ async function getChristmasBossState(db, char) {
     const lastFightAt = Number(char.christmas_boss_last_fight || 0);
     const nextFightAt = lastFightAt ? lastFightAt + CHRISTMAS_BOSS.cooldownSeconds : 0;
     const cooldownRemaining = Math.max(0, nextFightAt - now);
+    const startsAt = christmasBossStartsAt();
+    const started = now >= startsAt;
     const endsAt = christmasBossEndsAt();
     const ended = now >= endsAt;
     const points = Math.max(0, Number(char.christmas_boss_points || 0));
@@ -27486,12 +27505,14 @@ async function getChristmasBossState(db, char) {
         cooldownSeconds: CHRISTMAS_BOSS.cooldownSeconds,
         frostPointsDivisor: CHRISTMAS_BOSS.frostPointsDivisor,
         guaranteedPoints: CHRISTMAS_BOSS.guaranteedPoints,
+        startsAt,
+        started,
         endsAt,
         ended,
         lastFightAt,
         nextFightAt,
         cooldownRemaining,
-        canFight: unlocked && !ended && cooldownRemaining <= 0,
+        canFight: unlocked && started && !ended && cooldownRemaining <= 0,
         points,
         milestones,
         // Same smallest-first contract as the Trial milestones.
@@ -27529,6 +27550,14 @@ router.post('/christmas-boss/fight', auth, async (req, res) => {
                 requiresSet: true,
                 pieces: before.pieces,
                 required: before.required,
+                state: before,
+            });
+        }
+        if (!before.started) {
+            return res.status(403).json({
+                error: 'The Frostbite Boss event has not started yet.',
+                notStarted: true,
+                startsAt: before.startsAt,
                 state: before,
             });
         }
@@ -27693,7 +27722,7 @@ module.exports = {
     getMaxUpgradeSlots, isCelestialSet, isCelestialItem, celestialZoneIndex, celestialSetAllowedInZone,
     generateCelestialSetItem, generateCelestialShopPieces, generateBackendInventory, generateBackendRandomItem,
     generateLootFromBox, calcFrostDmg,
-    CHRISTMAS_BOSS, buildChristmasBoss, rollChristmasBossGold, getChristmasBossState, christmasBossEndsAt,
+    CHRISTMAS_BOSS, buildChristmasBoss, rollChristmasBossGold, getChristmasBossState, christmasBossStartsAt, christmasBossEndsAt,
     getCelestialMechanics, getCelestialStatus, getPhoenixState, normalizeCelestialAllocation, celestialPrimordialBudget,
     applyCelestialCombatState, celestialPreventsCounter, CELESTIAL_STAT_MULT,
     DEFAULT_ATTACK_ZONES, DEFAULT_BLOCK_ZONES, EQUIPMENT_SLOTS,
