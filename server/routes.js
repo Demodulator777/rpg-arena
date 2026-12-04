@@ -250,6 +250,16 @@ let _apiLogTableReady = false;
 let _inputActivityTableReady = false;
 const _apiLogCleanupAt = new Map();
 const API_LOG_CLEANUP_INTERVAL_MS = 60_000;
+const _routePayloadCache = new Map();
+
+async function cachedRoutePayload(cacheKey, ttlMs, load) {
+    const now = Date.now();
+    const hit = _routePayloadCache.get(cacheKey);
+    if (hit && now - hit.at < ttlMs) return hit.value;
+    const value = await load();
+    _routePayloadCache.set(cacheKey, { value, at: now });
+    return value;
+}
 
 // ── API Log Middleware ──────────────────────────────────────────────
 async function ensureApiLogTable(db) {
@@ -5849,7 +5859,7 @@ ACHIEVEMENTS.push(...buildHonorAndCelestialAchievements());
 async function buildAchievementMetricSnapshot(db, char) {
     const now = Math.floor(Date.now() / 1000);
     const weekStart = getCurrentWeekStart(now);
-    const [missionRows, monsterRows, referralRow, raidRow, gatekeeperRows, crawlerRow, weeklyDmgRow, warDmgRow, honorRow] = await Promise.all([
+    const [missionRows, monsterRows, referralRow, raidRow, gatekeeperRows, crawlerRow, weeklyDmgRow, warDmgRow, honorRow, equippedItems] = await Promise.all([
         dbAll(db, 'SELECT fights, wins, spot_id, map_type, zone_id FROM character_mission_spot_stats WHERE char_id = ?', [char.id]),
         dbAll(db, 'SELECT source, monster_key, kills FROM character_monster_stats WHERE char_id = ?', [char.id]),
         char.user_id
@@ -5877,6 +5887,7 @@ async function buildAchievementMetricSnapshot(db, char) {
         `, [char.id, weekStart, char.id, weekStart]),
         dbGet(db, 'SELECT COALESCE(SUM(damage_dealt), 0) AS total FROM war_performance WHERE char_id = ?', [char.id]),
         dbGet(db, 'SELECT COALESCE(SUM(CASE WHEN delta > 0 THEN delta ELSE 0 END), 0) AS earned FROM honor_changes WHERE char_id = ?', [char.id]),
+        getEquippedItemsArray(db, char.id),
     ]);
 
     const missionTotals = {
@@ -5943,6 +5954,25 @@ async function buildAchievementMetricSnapshot(db, char) {
         gatekeeperTotals.keys.add(key);
     }
 
+    const maxItemStat = (items, slot, keys) => {
+        let maxVal = 0;
+        for (const item of items) {
+            try {
+                const data = typeof item.item_data === 'string' ? JSON.parse(item.item_data) : item.item_data;
+                if (slot && data?.slot !== slot) continue;
+                const stats = data?.stats || {};
+                const wpStats = data?.wp_stats || {};
+                for (const key of keys) {
+                    const value = Number(stats[key] || 0) + Number(wpStats[key] || 0);
+                    if (value > maxVal) maxVal = value;
+                }
+            } catch {}
+        }
+        return maxVal;
+    };
+    const weaponElemDmgMax = maxItemStat(equippedItems, 'weapon', ['pyro_dmg', 'water_dmg', 'wind_dmg', 'electro_dmg']);
+    const elemResistMax = maxItemStat(equippedItems, null, ['pyro_resist', 'water_resist', 'wind_resist', 'electro_resist']);
+
     return {
         wins: char.wins || 0,
         battles: (char.wins || 0) + (char.losses || 0),
@@ -5982,6 +6012,8 @@ async function buildAchievementMetricSnapshot(db, char) {
         // tournaments) is not in the table, so standing is a floor for lifetime Honor.
         honor_earned: Math.max(Number(honorRow?.earned || 0), Number(char.honor || 0)),
         honor_current: Number(char.honor || 0),
+        weapon_elem_dmg_max: weaponElemDmgMax,
+        elem_resist_max: elemResistMax,
         missionTotals,
         celestialTotals,
         monsterTotals,
@@ -6037,43 +6069,9 @@ async function getAchievementMetricValue(db, char, achievement, snapshot = null)
     if (metric === 'stat_crit_chance') return Number(char.crit_chance) || 0;
     if (metric === 'tournament_wins') return Number(char.tournament_wins) || 0;
 
-    // Elemental damage/resistance achievements
-    if (metric === 'weapon_elem_dmg_max') {
-        const equipped = await getEquippedItemsArray(db, char.id);
-        const elemDmgKeys = ['pyro_dmg', 'water_dmg', 'wind_dmg', 'electro_dmg'];
-        let maxVal = 0;
-        for (const item of equipped) {
-            try {
-                const data = typeof item.item_data === 'string' ? JSON.parse(item.item_data) : item.item_data;
-                if (data?.slot !== 'weapon') continue;
-                const stats = data?.stats || {};
-                const wpStats = data?.wp_stats || {};
-                for (const k of elemDmgKeys) {
-                    const v = Number(stats[k] || 0) + Number(wpStats[k] || 0);
-                    if (v > maxVal) maxVal = v;
-                }
-            } catch {}
-        }
-        return maxVal;
-    }
-
-    if (metric === 'elem_resist_max') {
-        const equipped = await getEquippedItemsArray(db, char.id);
-        const elemResistKeys = ['pyro_resist', 'water_resist', 'wind_resist', 'electro_resist'];
-        let maxVal = 0;
-        for (const item of equipped) {
-            try {
-                const data = typeof item.item_data === 'string' ? JSON.parse(item.item_data) : item.item_data;
-                const stats = data?.stats || {};
-                const wpStats = data?.wp_stats || {};
-                for (const k of elemResistKeys) {
-                    const v = Number(stats[k] || 0) + Number(wpStats[k] || 0);
-                    if (v > maxVal) maxVal = v;
-                }
-            } catch {}
-        }
-        return maxVal;
-    }
+    // Elemental damage/resistance achievements (computed once in the snapshot).
+    if (metric === 'weapon_elem_dmg_max') return metrics.weapon_elem_dmg_max || 0;
+    if (metric === 'elem_resist_max') return metrics.elem_resist_max || 0;
 
     if (metric === 'mission_wins_total') return metrics.missionTotals.wins;
     if (metric === 'mission_fights_total') return metrics.missionTotals.fights;
@@ -10887,13 +10885,25 @@ async function hasOffHandTraining(db, charId) {
     return !!row;
 }
 
+async function getEquippedInventoryMap(db, eq) {
+    const ids = Array.from(new Set(
+        EQUIPMENT_SLOTS.map(slot => eq[`${slot}_id`]).filter(id => id !== null && id !== undefined && id !== '')
+    ));
+    if (!ids.length) return new Map();
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = await dbAll(db, `SELECT * FROM inventory WHERE id IN (${placeholders})`, ids);
+    return new Map(rows.map(row => [String(row.id), row]));
+}
+
 async function getEquippedItems(db, charId) {
-    const char = await dbGet(db, 'SELECT class FROM characters WHERE id=?', [charId]);
-    const eq = await dbGet(db, 'SELECT * FROM equipment WHERE char_id = ?', [charId]);
-    if (!eq) return {};
+    const row = await dbGet(db, 'SELECT c.class AS char_class, e.* FROM characters c LEFT JOIN equipment e ON e.char_id = c.id WHERE c.id=?', [charId]);
+    if (!row || row.char_id === null || row.char_id === undefined) return {};
+    const eq = row;
+    const charClass = row.char_class;
+    const inventoryById = await getEquippedInventoryMap(db, eq);
 
     // Check if rogue has dual-wield unlocked
-    const dualWield = char?.class === 'rogue' && await hasOffHandTraining(db, charId);
+    const dualWield = charClass === 'rogue' && await hasOffHandTraining(db, charId);
 
     const slots = {};
     for (const slot of EQUIPMENT_SLOTS) {
@@ -10901,7 +10911,7 @@ async function getEquippedItems(db, charId) {
             // Shield slot is now "off-hand weapon" for dual-wielders
             const itemId = eq[`shield_id`];
             if (itemId) {
-                const inv = await dbGet(db, 'SELECT * FROM inventory WHERE id = ?', [itemId]);
+                const inv = inventoryById.get(String(itemId));
                 if (inv) {
                     const data = JSON.parse(inv.item_data);
                     if (inv.weapon_type) data.weaponType = data.weaponType || inv.weapon_type;
@@ -10915,7 +10925,7 @@ async function getEquippedItems(db, charId) {
         } else {
             const itemId = eq[`${slot}_id`];
             if (itemId) {
-                const inv = await dbGet(db, 'SELECT * FROM inventory WHERE id = ?', [itemId]);
+                const inv = inventoryById.get(String(itemId));
                 if (inv) {
                     const data = JSON.parse(inv.item_data);
                     if (inv.weapon_type) data.weaponType = data.weaponType || inv.weapon_type;
@@ -10930,15 +10940,10 @@ async function getEquippedItems(db, charId) {
 async function getEquippedItemsArray(db, charId) {
     const eq = await dbGet(db, 'SELECT * FROM equipment WHERE char_id = ?', [charId]);
     if (!eq) return [];
-    const items = [];
-    for (const slot of EQUIPMENT_SLOTS) {
-        const itemId = eq[`${slot}_id`];
-        if (itemId) {
-            const inv = await dbGet(db, 'SELECT * FROM inventory WHERE id = ?', [itemId]);
-            if (inv) items.push(inv);
-        }
-    }
-    return items;
+    const inventoryById = await getEquippedInventoryMap(db, eq);
+    return EQUIPMENT_SLOTS
+        .map(slot => inventoryById.get(String(eq[`${slot}_id`])))
+        .filter(Boolean);
 }
 
 async function getInventoryMaterials(db, charId) {
@@ -12428,35 +12433,38 @@ router.post('/squads/leave', auth, async (req, res) => {
 router.get('/squads/leaderboard', auth, async (req, res) => {
     try {
         const db = await getDb();
-        // Use lifetime total_gold_earned for "cumulative gold".
-        const rows = await dbAll(db, `
-            SELECT
-                s.id,
-                s.name,
-                s.squad_tag,
-                s.logo,
-                COUNT(sm.char_id) AS member_count,
-                CAST(AVG(c.level) AS INTEGER) AS avg_level,
-                CAST(AVG(c.total_gold_earned) AS INTEGER) AS avg_gold_earned,
-                SUM(c.total_gold_earned) AS total_gold_earned
-            FROM squads s
-                     JOIN squad_members sm ON sm.squad_id = s.id
-                     JOIN characters c ON c.id = sm.char_id
-            GROUP BY s.id
-            ORDER BY total_gold_earned DESC
-                LIMIT 200
-        `, []);
-        res.json(rows.map(r => ({
-            id: Number(r.id || 0),
-            name: r.name,
-            tag: r.squad_tag || null,
-            squad_tag: r.squad_tag || null,
-            logo: r.logo || null,
-            member_count: Number(r.member_count || 0),
-            avg_level: Number(r.avg_level || 0),
-            avg_gold_earned: Number(r.avg_gold_earned || 0),
-            total_gold_earned: Number(r.total_gold_earned || 0),
-        })));
+        const payload = await cachedRoutePayload('leaderboard:squads', 30_000, async () => {
+            // Use lifetime total_gold_earned for "cumulative gold".
+            const rows = await dbAll(db, `
+                SELECT
+                    s.id,
+                    s.name,
+                    s.squad_tag,
+                    s.logo,
+                    COUNT(sm.char_id) AS member_count,
+                    CAST(AVG(c.level) AS INTEGER) AS avg_level,
+                    CAST(AVG(c.total_gold_earned) AS INTEGER) AS avg_gold_earned,
+                    SUM(c.total_gold_earned) AS total_gold_earned
+                FROM squads s
+                         JOIN squad_members sm ON sm.squad_id = s.id
+                         JOIN characters c ON c.id = sm.char_id
+                GROUP BY s.id
+                ORDER BY total_gold_earned DESC
+                    LIMIT 200
+            `, []);
+            return rows.map(r => ({
+                id: Number(r.id || 0),
+                name: r.name,
+                tag: r.squad_tag || null,
+                squad_tag: r.squad_tag || null,
+                logo: r.logo || null,
+                member_count: Number(r.member_count || 0),
+                avg_level: Number(r.avg_level || 0),
+                avg_gold_earned: Number(r.avg_gold_earned || 0),
+                total_gold_earned: Number(r.total_gold_earned || 0),
+            }));
+        });
+        res.json(payload);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -17893,11 +17901,16 @@ router.post('/attack/:targetId', auth, async (req, res) => {
 router.get('/leaderboard/records', auth, async (req, res) => {
     try {
         const db = await getDb();
-        const topDamage = await dbAll(db, "SELECT id, name, class, level, damage_dealt, top_damage_dealt FROM characters WHERE damage_dealt > 0 ORDER BY damage_dealt DESC LIMIT 10", []);
-        const topWins = await dbAll(db, "SELECT id, name, class, level, wins FROM characters WHERE wins > 0 ORDER BY wins DESC LIMIT 10", []);
-        const topHonor = await dbAll(db, "SELECT id, name, class, level, honor FROM characters WHERE honor > 0 ORDER BY honor DESC LIMIT 10", []);
-        const topSingle = await dbAll(db, "SELECT id, name, class, level, top_damage_dealt FROM characters WHERE top_damage_dealt > 0 ORDER BY top_damage_dealt DESC LIMIT 10", []);
-        res.json({ topDamage, topWins, topHonor, topSingle });
+        const payload = await cachedRoutePayload('leaderboard:records', 30_000, async () => {
+            const [topDamage, topWins, topHonor, topSingle] = await Promise.all([
+                dbAll(db, "SELECT id, name, class, level, damage_dealt, top_damage_dealt FROM characters WHERE damage_dealt > 0 ORDER BY damage_dealt DESC LIMIT 10", []),
+                dbAll(db, "SELECT id, name, class, level, wins FROM characters WHERE wins > 0 ORDER BY wins DESC LIMIT 10", []),
+                dbAll(db, "SELECT id, name, class, level, honor FROM characters WHERE honor > 0 ORDER BY honor DESC LIMIT 10", []),
+                dbAll(db, "SELECT id, name, class, level, top_damage_dealt FROM characters WHERE top_damage_dealt > 0 ORDER BY top_damage_dealt DESC LIMIT 10", []),
+            ]);
+            return { topDamage, topWins, topHonor, topSingle };
+        });
+        res.json(payload);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -17907,26 +17920,29 @@ router.get('/leaderboard', auth, async (req, res) => {
         const db = await getDb();
         const allowedSorts = ['wins','losses','draws','gold','level','total_gold_earned'];
         const sort = allowedSorts.includes(req.query.sort) ? req.query.sort : 'total_gold_earned';
-        const players = await dbAll(db, `SELECT c.id,c.name,c.class,c.level,c.xp,c.total_gold_earned,c.strength,c.defense,c.agility,c.magic,c.wins,c.losses,c.draws,c.honor,c.profile_pic,c.profile_badges,c.profile_pic_offset,c.active_ring,
-                                                 (SELECT COUNT(*) FROM character_achievements ca WHERE ca.char_id = c.id) AS achievements_completed,
-                                                sq.id AS squad_id, sq.name AS squad_name, sq.squad_tag AS squad_tag, sq.logo AS squad_logo
-                                         FROM characters c
-                                                  LEFT JOIN squad_members sm ON sm.char_id = c.id
-                                                  LEFT JOIN squads sq ON sq.id = sm.squad_id
-                                         ORDER BY c.${sort} DESC,c.level DESC LIMIT 2000`, []);
-        const defById = new Map(ACHIEVEMENTS.map(a => [a.id, a]));
-        res.json(players.map((p,i) => {
-            let ids = [];
-            try {
-                const parsed = p.profile_badges ? JSON.parse(p.profile_badges) : [];
-                if (Array.isArray(parsed)) ids = parsed.slice(0, 3).map(String);
-            } catch {}
-            const badges = ids.map(id => {
-                const def = defById.get(id);
-                return def ? { id: def.id, icon: def.icon, name: def.name, metric: def.metric || '', metric_key: def.metric_key || '', target: Number(def.target) || 0 } : null;
-            }).filter(Boolean);
-            return { ...p, rank: i + 1, profile_badges: badges, profile_pic_offset: (() => { try { return JSON.parse(p.profile_pic_offset || '{"x":50,"y":50}'); } catch { return { x: 50, y: 50 }; } })(), char_pic_offset: (() => { try { return JSON.parse(p.char_pic_offset || '{"x":50,"y":50,"z":1}'); } catch { return { x: 50, y: 50, z: 1 }; } })() };
-        }));
+        const payload = await cachedRoutePayload(`leaderboard:${sort}`, 15_000, async () => {
+            const players = await dbAll(db, `SELECT c.id,c.name,c.class,c.level,c.xp,c.total_gold_earned,c.strength,c.defense,c.agility,c.magic,c.wins,c.losses,c.draws,c.honor,c.profile_pic,c.profile_badges,c.profile_pic_offset,c.active_ring,
+                                                     (SELECT COUNT(*) FROM character_achievements ca WHERE ca.char_id = c.id) AS achievements_completed,
+                                                    sq.id AS squad_id, sq.name AS squad_name, sq.squad_tag AS squad_tag, sq.logo AS squad_logo
+                                             FROM characters c
+                                                      LEFT JOIN squad_members sm ON sm.char_id = c.id
+                                                      LEFT JOIN squads sq ON sq.id = sm.squad_id
+                                             ORDER BY c.${sort} DESC,c.level DESC LIMIT 2000`, []);
+            const defById = new Map(ACHIEVEMENTS.map(a => [a.id, a]));
+            return players.map((p,i) => {
+                let ids = [];
+                try {
+                    const parsed = p.profile_badges ? JSON.parse(p.profile_badges) : [];
+                    if (Array.isArray(parsed)) ids = parsed.slice(0, 3).map(String);
+                } catch {}
+                const badges = ids.map(id => {
+                    const def = defById.get(id);
+                    return def ? { id: def.id, icon: def.icon, name: def.name, metric: def.metric || '', metric_key: def.metric_key || '', target: Number(def.target) || 0 } : null;
+                }).filter(Boolean);
+                return { ...p, rank: i + 1, profile_badges: badges, profile_pic_offset: (() => { try { return JSON.parse(p.profile_pic_offset || '{"x":50,"y":50}'); } catch { return { x: 50, y: 50 }; } })(), char_pic_offset: (() => { try { return JSON.parse(p.char_pic_offset || '{"x":50,"y":50,"z":1}'); } catch { return { x: 50, y: 50, z: 1 }; } })() };
+            });
+        });
+        res.json(payload);
     } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -17941,60 +17957,94 @@ router.get('/leaderboard', auth, async (req, res) => {
 // who loses gets recorded as nothing, and a defender who wins is counted as an "attacker
 // loss". That is why the public view used to under-report losses so badly.
 async function weeklyBattleRows(db, weekStart, weekEnd) {
-    return dbAll(db, `
-        SELECT char_id,
-               SUM(battles) AS battles,
-               SUM(wins) AS wins,
-               SUM(losses) AS losses,
-               SUM(draws) AS draws,
-               SUM(dmg_dealt) AS dmg_dealt,
-               SUM(dmg_taken) AS dmg_taken
-        FROM (
-                 -- PvP: as attacker
-                 SELECT attacker_id AS char_id,
-                        COUNT(*) AS battles,
-                        SUM(CASE WHEN winner_id = attacker_id THEN 1 ELSE 0 END) AS wins,
-                        SUM(CASE WHEN winner_id != attacker_id AND winner_id != 0 THEN 1 ELSE 0 END) AS losses,
-                        SUM(CASE WHEN winner_id = 0 THEN 1 ELSE 0 END) AS draws,
-                        SUM(COALESCE(total_dmg_dealt, 0)) AS dmg_dealt,
-                        SUM(COALESCE(total_dmg_taken, 0)) AS dmg_taken
-                 FROM battles
-                 WHERE fought_at >= ? AND fought_at < ?
-                 GROUP BY attacker_id
+    const pvpSql = `
+        SELECT attacker_id AS char_id,
+               COUNT(*) AS battles,
+               SUM(CASE WHEN winner_id = attacker_id THEN 1 ELSE 0 END) AS wins,
+               SUM(CASE WHEN winner_id != attacker_id AND winner_id != 0 THEN 1 ELSE 0 END) AS losses,
+               SUM(CASE WHEN winner_id = 0 THEN 1 ELSE 0 END) AS draws,
+               SUM(COALESCE(total_dmg_dealt, 0)) AS dmg_dealt,
+               SUM(COALESCE(total_dmg_taken, 0)) AS dmg_taken
+        FROM battles
+        WHERE fought_at >= ? AND fought_at < ?
+        GROUP BY attacker_id
 
-                 UNION ALL
+        UNION ALL
 
-                 -- PvP: as defender (the half that was previously missing)
-                 SELECT defender_id AS char_id,
-                        COUNT(*) AS battles,
-                        SUM(CASE WHEN winner_id = defender_id THEN 1 ELSE 0 END) AS wins,
-                        SUM(CASE WHEN winner_id != defender_id AND winner_id != 0 THEN 1 ELSE 0 END) AS losses,
-                        SUM(CASE WHEN winner_id = 0 THEN 1 ELSE 0 END) AS draws,
-                        SUM(COALESCE(total_dmg_taken, 0)) AS dmg_dealt,
-                        SUM(COALESCE(total_dmg_dealt, 0)) AS dmg_taken
-                 FROM battles
-                 WHERE defender_id > 0 AND fought_at >= ? AND fought_at < ?
-                 GROUP BY defender_id
+        SELECT defender_id AS char_id,
+               COUNT(*) AS battles,
+               SUM(CASE WHEN winner_id = defender_id THEN 1 ELSE 0 END) AS wins,
+               SUM(CASE WHEN winner_id != defender_id AND winner_id != 0 THEN 1 ELSE 0 END) AS losses,
+               SUM(CASE WHEN winner_id = 0 THEN 1 ELSE 0 END) AS draws,
+               SUM(COALESCE(total_dmg_taken, 0)) AS dmg_dealt,
+               SUM(COALESCE(total_dmg_dealt, 0)) AS dmg_taken
+        FROM battles
+        WHERE defender_id > 0 AND fought_at >= ? AND fought_at < ?
+        GROUP BY defender_id
+    `;
+    const missionSql = db.driver === 'mysql'
+        ? `
+            SELECT m.receiver_id AS char_id,
+                   COUNT(*) AS battles,
+                   SUM(CASE WHEN jt.won = 1 THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN jt.won = 0 AND (jt.isDraw IS NULL OR jt.isDraw = 0) THEN 1 ELSE 0 END) AS losses,
+                   SUM(CASE WHEN jt.isDraw = 1 THEN 1 ELSE 0 END) AS draws,
+                   SUM(COALESCE(jt.dmg_dealt, 0)) AS dmg_dealt,
+                   SUM(COALESCE(jt.dmg_taken, 0)) AS dmg_taken
+            FROM messages m
+            JOIN JSON_TABLE(
+                CASE WHEN JSON_VALID(SUBSTRING(m.body, 15)) THEN SUBSTRING(m.body, 15) ELSE '{}' END,
+                '$' COLUMNS (
+                    type VARCHAR(32) PATH '$.type',
+                    won INT PATH '$.won',
+                    isDraw INT PATH '$.isDraw',
+                    dmg_dealt BIGINT PATH '$.totalDmgDealt',
+                    dmg_taken BIGINT PATH '$.totalDmgTaken'
+                )
+            ) jt
+            WHERE m.body LIKE 'BATTLE_REPORT:%'
+              AND m.sent_at >= ? AND m.sent_at < ?
+              AND jt.type = 'mission'
+            GROUP BY m.receiver_id
+        `
+        : `
+            SELECT receiver_id AS char_id,
+                   COUNT(*) AS battles,
+                   SUM(CASE WHEN json_extract(substr(body, 15), '$.won') = 1 THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN json_extract(substr(body, 15), '$.won') = 0
+                       AND (json_extract(substr(body, 15), '$.isDraw') IS NULL OR json_extract(substr(body, 15), '$.isDraw') = 0) THEN 1 ELSE 0 END) AS losses,
+                   SUM(CASE WHEN json_extract(substr(body, 15), '$.isDraw') = 1 THEN 1 ELSE 0 END) AS draws,
+                   SUM(COALESCE(json_extract(substr(body, 15), '$.totalDmgDealt'), 0)) AS dmg_dealt,
+                   SUM(COALESCE(json_extract(substr(body, 15), '$.totalDmgTaken'), 0)) AS dmg_taken
+            FROM messages
+            WHERE body LIKE 'BATTLE_REPORT:%'
+              AND json_extract(substr(body, 15), '$.type') = 'mission'
+              AND sent_at >= ? AND sent_at < ?
+            GROUP BY receiver_id
+        `;
 
-                 UNION ALL
+    const [pvpRows, missionRows] = await Promise.all([
+        dbAll(db, pvpSql, [weekStart, weekEnd, weekStart, weekEnd]),
+        dbAll(db, missionSql, [weekStart, weekEnd]),
+    ]);
 
-                 -- Missions: one BATTLE_REPORT addressed to the player
-                 SELECT receiver_id AS char_id,
-                        COUNT(*) AS battles,
-                        SUM(CASE WHEN json_extract(substr(body, 15), '$.won') = 1 THEN 1 ELSE 0 END) AS wins,
-                        SUM(CASE WHEN json_extract(substr(body, 15), '$.won') = 0
-                            AND (json_extract(substr(body, 15), '$.isDraw') IS NULL OR json_extract(substr(body, 15), '$.isDraw') = 0) THEN 1 ELSE 0 END) AS losses,
-                        SUM(CASE WHEN json_extract(substr(body, 15), '$.isDraw') = 1 THEN 1 ELSE 0 END) AS draws,
-                        SUM(COALESCE(json_extract(substr(body, 15), '$.totalDmgDealt'), 0)) AS dmg_dealt,
-                        SUM(COALESCE(json_extract(substr(body, 15), '$.totalDmgTaken'), 0)) AS dmg_taken
-                 FROM messages
-                 WHERE body LIKE 'BATTLE_REPORT:%'
-                   AND json_extract(substr(body, 15), '$.type') = 'mission'
-                   AND sent_at >= ? AND sent_at < ?
-                 GROUP BY receiver_id
-              ) AS weekly_battle_rows
-        GROUP BY char_id
-    `, [weekStart, weekEnd, weekStart, weekEnd, weekStart, weekEnd]);
+    const totals = new Map();
+    for (const row of pvpRows.concat(missionRows)) {
+        const charId = Number(row.char_id || 0);
+        if (!charId) continue;
+        let total = totals.get(charId);
+        if (!total) {
+            total = { char_id: charId, battles: 0, wins: 0, losses: 0, draws: 0, dmg_dealt: 0, dmg_taken: 0 };
+            totals.set(charId, total);
+        }
+        total.battles += Number(row.battles || 0);
+        total.wins += Number(row.wins || 0);
+        total.losses += Number(row.losses || 0);
+        total.draws += Number(row.draws || 0);
+        total.dmg_dealt += Number(row.dmg_dealt || 0);
+        total.dmg_taken += Number(row.dmg_taken || 0);
+    }
+    return Array.from(totals.values());
 }
 
 // Server-wide totals = the sum of the per-player rows, i.e. exactly what the admin panel
@@ -18017,6 +18067,7 @@ router.get('/leaderboard/weekly/stats', auth, async (req, res) => {
         const weekStart = getCurrentWeekStart(now);
         const weekEnd = weekStart + 7 * 86400;
 
+        const payload = await cachedRoutePayload(`leaderboard:weekly-stats:${weekStart}`, 20_000, async () => {
         const rows = await weeklyBattleRows(db, weekStart, weekEnd);
         const totals = sumWeeklyBattleRows(rows);
         const total_battles = totals.battles;
@@ -18059,7 +18110,9 @@ router.get('/leaderboard/weekly/stats', auth, async (req, res) => {
             stats.sort((a, b) => b.total_battles - a.total_battles || b.wins - a.wins);
         }
 
-        res.json({ week_start: weekStart, total_battles, total_wins, total_losses, total_draws, stats });
+        return { week_start: weekStart, total_battles, total_wins, total_losses, total_draws, stats };
+        });
+        res.json(payload);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -18071,6 +18124,7 @@ router.get('/leaderboard/weekly', auth, async (req, res) => {
         const weekStart = getCurrentWeekStart(now);
         const prevWeekStart = weekStart - 7 * 86400;
 
+        const payload = await cachedRoutePayload(`leaderboard:weekly:${weekStart}`, 20_000, async () => {
         // Get top 10 current week by damage
         const dmgRows = await dbAll(db, `
             SELECT wp.char_id, wp.damage_dealt AS total_dmg, wp.battles_fought AS total_battles
@@ -18254,7 +18308,7 @@ router.get('/leaderboard/weekly', auth, async (req, res) => {
             total_honor: Number(h.total_honor || 0), total_claims: 0,
         }));
 
-        res.json({
+        return {
             current_dmg_top: currentDmgTop,
             current_win_top: currentWinTop,
             current_honor_top: currentHonorTop,
@@ -18267,7 +18321,9 @@ router.get('/leaderboard/weekly', auth, async (req, res) => {
             previous_squad_dmg_winner: previousSquadDmgWinner,
             previous_squad_win_winner: previousSquadWinWinner,
             previous_squad_honor_winner: previousSquadHonorWinner,
+        };
         });
+        res.json(payload);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -18276,6 +18332,7 @@ router.get('/leaderboard/weekly/history', auth, async (req, res) => {
     try {
         const db = await getDb();
         const limit = Math.min(Number(req.query.limit) || 10, 52);
+        const payload = await cachedRoutePayload(`leaderboard:weekly-history:${limit}`, 30_000, async () => {
         const rows = await dbAll(db, `SELECT * FROM weekly_leaderboard_awards WHERE winner_char_id>0 OR win_winner_char_id>0 OR squad_winner_id>0 OR squad_win_winner_id>0 OR honor_winner_char_id>0 OR squad_honor_winner_id>0 ORDER BY week_start DESC LIMIT ?`, [limit]);
         const history_dmg = [];
         const history_win = [];
@@ -18368,7 +18425,9 @@ router.get('/leaderboard/weekly/history', auth, async (req, res) => {
                 });
             }
         }
-        res.json({ history_dmg, history_win, history_squad_dmg, history_squad_win, history_honor, history_squad_honor });
+        return { history_dmg, history_win, history_squad_dmg, history_squad_win, history_honor, history_squad_honor };
+        });
+        res.json(payload);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
