@@ -265,7 +265,7 @@ let token = (() => { const s = tokenStorage(); return s.getItem('rpg_token'); })
 let username = (() => { const s = tokenStorage(); return s.getItem('rpg_username'); })();
 let tabSession = sessionStorage.getItem('rpg_tab_session') || (() => { const id = Date.now().toString(36) + Math.random().toString(36).slice(2); sessionStorage.setItem('rpg_tab_session', id); return id; })();
 let character = null;
-let trainTimer = null, unreadTimer = null, topbarLiveTimer = null, chatPollTimer = null;
+let trainTimer = null, unreadTimer = null, topbarLiveTimer = null, chatPollTimer = null, frostBossTimer = null;
 let lbData = [];
 let forgeTab = 'refine', invTab = 'weapons';
 let forgeData = null;
@@ -2979,7 +2979,7 @@ function logout() {
     window.__banLockShown = false;
     window.__banWarningShown = false;
     tokenStorage().removeItem('rpg_token'); tokenStorage().removeItem('rpg_username');
-    [trainTimer, unreadTimer, topbarLiveTimer, chatPollTimer].forEach(t=>clearInterval(t));
+    [trainTimer, unreadTimer, topbarLiveTimer, chatPollTimer, frostBossTimer].forEach(t=>clearInterval(t));
     chatPollTimer = null;
     renderChatWidget();
     showScreen('auth');
@@ -3270,6 +3270,7 @@ function showScreen(name) {
         window.scrollTo(0, 0);
         renderTopBar();
         startPolling();
+        loadFrostBossStatus().catch(()=>{});
         renderChatWidget();
         syncChatPolling();
         return checkTravelStatus().then(() => {
@@ -3878,7 +3879,7 @@ function renderTopBar() {
 
 // ── Polling ───────────────────────────────────────────────────────────────
 function startPolling() {
-    [trainTimer, unreadTimer, topbarLiveTimer, chatPollTimer].forEach(t=>clearInterval(t));
+    [trainTimer, unreadTimer, topbarLiveTimer, chatPollTimer, frostBossTimer].forEach(t=>clearInterval(t));
     chatPollTimer = null;
     trainTimer=setInterval(async()=>{
         try {
@@ -3898,6 +3899,10 @@ function startPolling() {
         if (!character) return;
         renderTopBar();
     },60000);
+    frostBossTimer=setInterval(()=>{
+        if (!character) return;
+        loadFrostBossStatus().catch(()=>{});
+    },300000);
     pollUnread();
     syncChatPolling();
 }
@@ -6893,19 +6898,45 @@ async function loadFrostBossStatus() {
 
 function renderFrostBossCard() {
     const el = document.getElementById('frost-boss-card');
-    if (!el) return;
+    const fab = document.getElementById('frost-boss-fab');
     const st = _frostBossState;
-    // Visible while the set unlocks it, and after the event ends only if the
-    // player still has earned rewards sitting unclaimed.
-    const visible = !!st && (st.unlocked || (st.ended && Number(st.claimableCount || 0) > 0));
-    if (!visible) {
+    const cd = st ? frostBossCooldownRemaining(st) : 0;
+    const claimable = Number(st?.claimableCount || 0);
+    const eventLive = !!st && !st.ended;
+    // The global launcher stays visible for the whole event so the boss is
+    // reachable during missions, travel, or PvP. The in-tab card appears once
+    // the set unlocks (or when ended rewards are still unclaimed).
+    const fabVisible = !!st && (eventLive || claimable > 0);
+    const cardVisible = !!st && (st.unlocked || (st.ended && claimable > 0));
+
+    if (fab) {
+        fab.classList.toggle('hidden', !fabVisible);
+        if (fabVisible) {
+            const bossName = st.boss?.name || 'Event Boss';
+            const pieces = Number(st.pieces || 0);
+            const required = Number(st.required || 5);
+            const statusText = claimable > 0
+                ? `\u{1F381} ${claimable} ` + _pt('para resgatar', 'to claim')
+                : (!st.unlocked
+                    ? `\u{1F512} ${pieces}/${required} ` + _pt('peças do conjunto', 'set pieces')
+                    : (cd > 0 ? `\u23F3 ${frostBossReadyText(cd)}` : `\u2694\uFE0F ` + _pt('Pronto', 'Ready')));
+            fab.innerHTML = `
+                <span class="frost-boss-fab-icon">${escHtml(st.boss?.emoji || '\u2744\uFE0F')}</span>
+                <span class="frost-boss-fab-copy">
+                    <span class="frost-boss-fab-name">${escHtml(bossName)}</span>
+                    <span class="frost-boss-fab-status">${escHtml(statusText)}</span>
+                </span>
+                ${claimable > 0 ? `<span class="frost-boss-fab-badge">${claimable}</span>` : ''}`;
+        }
+    }
+
+    if (!el) return;
+    if (!cardVisible) {
         el.classList.add('hidden');
         el.innerHTML = '';
         return;
     }
     el.classList.remove('hidden');
-    const cd = frostBossCooldownRemaining(st);
-    const claimable = Number(st.claimableCount || 0);
     el.innerHTML = `
         <div class="fb-card-main">
             <div class="fb-card-icon">${frostBossArtHtml()}</div>
@@ -13644,7 +13675,7 @@ function buildSquadLeaderboardRow(s, idx) {
     const rc = rank===1?'gold-rank':rank===2?'silver-rank':rank===3?'bronze-rank':'';
     const rs = rank===1?'🥇':rank===2?'🥈':rank===3?'🥉':`#${rank}`;
     const logoHtml = s.logo
-        ? `<img src="${escHtml(s.logo)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0">`
+        ? `<img src="${escHtml(s.logo)}" alt="" style="width:36px;height:36px;object-fit:contain;flex-shrink:0">`
         : `<div style="width:36px;height:36px;border-radius:50%;flex-shrink:0;background:rgba(255,255,255,0.04);display:flex;align-items:center;justify-content:center;font-size:1rem">🛡️</div>`;
     return `<div class="lb-row" ${actionAttrs('showSquadDetail', s.id)}>
         <div class="lb-rank ${rc}">${rs}</div>
@@ -14783,7 +14814,7 @@ async function uploadSquadLogo() {
                 filename = 'logo.gif';
             } else {
                 blob = await resizeImageToBlob(file, 200 * 1024);
-                filename = 'logo.jpg';
+                filename = (blob.type === 'image/png') ? 'logo.png' : 'logo.jpg';
             }
             const fd = new FormData();
             fd.append('logo', blob, filename);
@@ -14802,31 +14833,66 @@ function resizeImageToBlob(file, maxBytes) {
     return new Promise((resolve, reject) => {
         const img = new Image();
         img.onload = () => {
+            // Preserve transparency: encode as PNG (lossless, alpha kept) whenever it fits.
+            // Only fall back to JPEG (alpha dropped) if PNG cannot be brought under maxBytes.
             let w = img.width, h = img.height;
             const maxDim = 600;
-            if (w > maxDim || h > maxDim) {
-                const ratio = Math.min(maxDim / w, maxDim / h);
-                w = Math.round(w * ratio);
-                h = Math.round(h * ratio);
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0, w, h);
-            let quality = 0.9;
-            const tryEncode = () => {
+            const scale = () => {
+                if (w > maxDim || h > maxDim) {
+                    const ratio = Math.min(maxDim / w, maxDim / h);
+                    w = Math.round(w * ratio);
+                    h = Math.round(h * ratio);
+                }
+            };
+            scale();
+
+            const render = () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                ctx.clearRect(0, 0, w, h);
+                ctx.drawImage(img, 0, 0, w, h);
+                return canvas;
+            };
+
+            const tryPng = (attempts) => {
+                const canvas = render();
                 canvas.toBlob(blob => {
                     if (!blob) return reject(new Error('Failed to encode image'));
-                    if (blob.size <= maxBytes || quality <= 0.1) {
-                        resolve(blob);
+                    if (blob.size <= maxBytes || attempts <= 0) {
+                        // If PNG too big and no attempts left, fall back to JPEG.
+                        if (blob.size > maxBytes && attempts <= 0) {
+                            tryJpeg(canvas);
+                        } else {
+                            resolve(blob);
+                        }
                     } else {
-                        quality = Math.max(0.1, quality - 0.15);
-                        tryEncode();
+                        // Shrink dimensions and retry PNG.
+                        w = Math.max(64, Math.round(w * 0.85));
+                        h = Math.max(64, Math.round(h * 0.85));
+                        tryPng(attempts - 1);
                     }
-                }, 'image/jpeg', quality);
+                }, 'image/png');
             };
-            tryEncode();
+
+            const tryJpeg = (canvas) => {
+                let quality = 0.9;
+                const enc = () => {
+                    canvas.toBlob(blob => {
+                        if (!blob) return reject(new Error('Failed to encode image'));
+                        if (blob.size <= maxBytes || quality <= 0.1) {
+                            resolve(blob);
+                        } else {
+                            quality = Math.max(0.1, quality - 0.15);
+                            enc();
+                        }
+                    }, 'image/jpeg', quality);
+                };
+                enc();
+            };
+
+            tryPng(4);
         };
         img.onerror = () => reject(new Error('Failed to load image'));
         img.src = URL.createObjectURL(file);
@@ -15129,7 +15195,7 @@ function buildLeaderboardRow(p, fallbackRank = 1, extraClass = '') {
         ? `<div class="lb-badges">${badges.slice(0,3).map(b => `<span class="lb-badge" title="${escHtml(b.name || b.id)}">${badgeIconImg(b.id, b)}</span>`).join('')}</div>`
         : '';
     const squadHtml = p.squad_id
-        ? `<span ${actionAttrs('showSquadDetail', p.squad_id)} style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;flex-shrink:0;margin-left:6px">${p.squad_logo ? `<img src="${escHtml(p.squad_logo)}" alt="" style="width:28px;height:28px;border-radius:50%;object-fit:cover;border:none">` : `<span style="font-size:1rem">🛡️</span>`}<span style="font-size:0.8rem;color:var(--gold)">${p.squad_tag ? `[${escHtml(p.squad_tag)}]` : escHtml(p.squad_name||'')}</span></span>`
+        ? `<span ${actionAttrs('showSquadDetail', p.squad_id)} style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;flex-shrink:0;margin-left:6px">${p.squad_logo ? `<img src="${escHtml(p.squad_logo)}" alt="" style="width:28px;height:28px;object-fit:contain;border:none">` : `<span style="font-size:1rem">🛡️</span>`}<span style="font-size:0.8rem;color:var(--gold)">${p.squad_tag ? `[${escHtml(p.squad_tag)}]` : escHtml(p.squad_name||'')}</span></span>`
         : '';
     return `<div class="lb-row ${extraClass}" ${actionAttrs('openProfile', p.id)}>
             <div class="lb-rank ${rc}">${rs}</div>
@@ -15356,7 +15422,7 @@ function renderLeaderboard() {
                     const y = new Date(h.week_start * 1000).getUTCFullYear();
                     const val = isHonor ? (Number(h.total_honor ?? h.net_honor) > 0 ? '+' : '') + Number(h.total_honor ?? h.net_honor).toLocaleString() + _pt(' honra', ' honor') : (isDmg ? Number(h.total_dmg).toLocaleString() + _pt(' dano', ' dmg') : Number(h.total_wins).toLocaleString() + _pt(' vitórias', ' wins'));
                     const logoHtml = h.logo
-                        ? `<img src="${escHtml(h.logo)}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;border:2px solid var(--gold);margin-bottom:4px">`
+                        ? `<img src="${escHtml(h.logo)}" alt="" style="width:40px;height:40px;object-fit:contain;border:2px solid var(--gold);margin-bottom:4px">`
                         : `<div style="width:40px;height:40px;border-radius:50%;border:2px solid var(--gold);margin:0 auto 4px;background:rgba(255,255,255,0.04);display:flex;align-items:center;justify-content:center;font-size:1.1rem">🛡️</div>`;
                     html += `<div style="flex-shrink:0;background:linear-gradient(135deg,rgba(255,215,0,0.08),rgba(255,215,0,0.02));border:1px solid rgba(255,215,0,0.2);border-radius:10px;padding:10px 14px;text-align:center;min-width:120px;cursor:pointer" ${actionAttrs('showSquadDetail', h.squad_id)}>
                         <div style="font-size:10px;color:#6a6a70;margin-bottom:4px">${_pt('Semana', 'Week')} ${wn} (${y})</div>
@@ -15390,7 +15456,7 @@ function renderLeaderboard() {
                     const val = isHonor ? (Number(s.total_honor) > 0 ? '+' : '') + Number(s.total_honor).toLocaleString() : (isDmg ? Number(s.total_dmg).toLocaleString() : Number(s.total_wins).toLocaleString());
                     const secondVal = isHonor ? (s.counted_members || 0) : s.total_battles;
                     const logoHtml = s.logo
-                        ? `<img src="${escHtml(s.logo)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0">`
+                        ? `<img src="${escHtml(s.logo)}" alt="" style="width:36px;height:36px;object-fit:contain;flex-shrink:0">`
                         : `<div style="width:36px;height:36px;border-radius:50%;flex-shrink:0;background:rgba(255,255,255,0.04);display:flex;align-items:center;justify-content:center;font-size:1rem">🛡️</div>`;
                     html += `<div class="lb-row" ${actionAttrs('showSquadDetail', s.squad_id)}>
                         <div class="lb-rank ${rc}">${rs}</div>
@@ -15624,7 +15690,7 @@ async function openProfile(id) {
                 <div style="display:flex;justify-content:space-between"><span style="color:var(--text-dim);font-size:0.82rem">${_pt('Conquistas','Achievements')}</span><span style="color:var(--gold);font-weight:600">🏆 ${achievementsCompleted.toLocaleString()}</span></div>
                 <div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);padding-top:7px;margin-top:2px"><span style="color:var(--text-dim);font-size:0.82rem">${_pt('Total Ganho','Total Earned')}</span><span style="color:var(--gold);font-weight:600">💰 ${(p.total_gold_earned??p.gold??0).toLocaleString()}</span></div>
                 <div style="display:flex;justify-content:space-between"><span style="color:var(--text-dim);font-size:0.82rem">${_pt('Total Perdido','Total Lost')}</span><span style="color:var(--red-light);font-weight:600">💸 ${(p.total_gold_lost??0).toLocaleString()}</span></div>
-                ${p.squad_name ? `<div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--border);padding-top:7px;margin-top:2px"><span style="color:var(--text-dim);font-size:0.82rem">${_pt('Esquadrão','Squad')}</span><span style="display:flex;align-items:center;gap:6px;font-weight:600;color:var(--gold)">${p.squad_logo ? `<img src="${escHtml(p.squad_logo)}" alt="" style="width:18px;height:18px;border-radius:50%;object-fit:cover">` : ''}${escHtml(p.squad_name)}${p.squad_role ? `<span style="font-weight:500;font-size:0.8rem;color:var(--text-dim)">· ${squadRoleDisplay(p.squad_role, p.squad_role_labels, p.squad_custom_role_label)}</span>` : ''}</span></div>` : ''}
+                ${p.squad_name ? `<div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--border);padding-top:7px;margin-top:2px"><span style="color:var(--text-dim);font-size:0.82rem">${_pt('Esquadrão','Squad')}</span><span style="display:flex;align-items:center;gap:6px;font-weight:600;color:var(--gold)">${p.squad_logo ? `<img src="${escHtml(p.squad_logo)}" alt="" style="width:18px;height:18px;object-fit:contain;border:none">` : ''}${escHtml(p.squad_name)}${p.squad_role ? `<span style="font-weight:500;font-size:0.8rem;color:var(--text-dim)">· ${squadRoleDisplay(p.squad_role, p.squad_role_labels, p.squad_custom_role_label)}</span>` : ''}</span></div>` : ''}
               </div>
             </div>
           </div>
@@ -16386,17 +16452,8 @@ const NEWS_FEED = [
         title: { en: 'Celestial Equipment Arrives!', pt: 'Equipamento Celestial Chegou!'},
         short: { en: 'Five new Celestial sets with unique mechanics, elemental damage and powerful set bonuses — available in the Celestial shop.', pt: 'Cinco novos conjuntos Celestiais com mecânicas únicas, dano elemental e bônus de conjunto poderosos — disponíveis na loja do Celestial.'},
         body: { en: 'The Celestial now offers five legendary-quality sets: Sanguine Divinity, Aegis of Eternity, Wrath of the Heavens, Primordial Sovereign and Eternal Requiem. Each grants a unique 5/5 mechanic (vampiric healing, counter prevention, crit damage, elemental allocation and Phoenix resurrection) plus elemental damage, strength, defense, hit and crit bonuses. Equip all 5 pieces to unlock the full power of your chosen set. Visit the Celestial shop to start collecting.', pt: 'O Celestial agora oferece cinco conjuntos de qualidade lendária: Sanguine Divinity, Aegis of Eternity, Wrath of the Heavens, Primordial Sovereign e Eternal Requiem. Cada um concede uma mecânica única em 5/5 (cura vampírica, prevenção de contra-ataques, dano crítico, alocação elemental e ressurreição Fênix) além de dano elemental, força, defesa, acerto e crítico. Equipe todas as 5 peças para desbloquear o poder total do conjunto escolhido. Visite a loja do Celestial para começar a colecionar.'}
-    },
-    {
-        id: 'news-maintenance-2026-12-04',
-        type: 'announcement',
-        date: '2026-12-04',
-        image: '/images/assets/maintenance.png',
-        title: { en: 'Planned Maintenance — December 4th', pt: 'Manutenção Programada — 4 de Dezembro' },
-        short: { en: 'Scheduled maintenance on December 4th starting at approximately 9 AM CET. The game may experience downtime during this period.', pt: 'Manutenção agendada para 4 de dezembro com início por volta das 9h CET. O jogo poderá apresentar indisponibilidade durante este período.' },
-                body: { en: 'We will be performing planned maintenance on December 4th, starting at approximately 9 AM CET. During this time, the game could experience possible downtime. We do not have an estimated completion time at this moment. Please plan accordingly and thank you for your patience.', pt: 'Realizaremos uma manutenção programada no dia 4 de dezembro, com início por volta das 9h CET. Durante este período, o jogo poderá apresentar possível indisponibilidade. Não temos uma estimativa de conclusão neste momento. Por favor, planeje-se de acordo e agradecemos a sua paciência.' }
     }
-        ];
+];
 const NEWS_READ_KEY = 'rpg_read_news_ids';
 function getReadNewsIds() { try { return JSON.parse(localStorage.getItem(NEWS_READ_KEY) || '[]'); } catch { return []; } }
 function setReadNewsIds(ids) { try { localStorage.setItem(NEWS_READ_KEY, JSON.stringify(Array.from(new Set(ids)))); } catch {} }
@@ -16804,6 +16861,13 @@ async function deleteAllMessages() {
     } catch (e) { alert(e.message); }
 }
 window.deleteAllMessages = deleteAllMessages;
+function isChristmasGiftBoxReward(reward) {
+    if (!reward || typeof reward !== 'object') return false;
+    const boxes = [];
+    if (reward.lootbox) boxes.push(reward.lootbox);
+    if (Array.isArray(reward.lootboxes)) boxes.push(...reward.lootboxes);
+    return boxes.some(box => String(box?.id || '') === 'lootbox_christmas');
+}
 async function claimMessageReward(id) {
     try {
         const result = await api('POST', `/game/messages/${id}/claim-reward`);
@@ -16813,6 +16877,14 @@ async function claimMessageReward(id) {
         }
         if (typeof loadInventory === 'function') loadInventory();
         loadInbox();
+        if (isChristmasGiftBoxReward(result?.reward)) {
+            await openGameDialog({
+                title: '🎄 Christmas Gift',
+                message: 'Ho Ho Ho, you received a Christmas Gift Box, head to inventory, loot boxes to open it, Merry Christmas!',
+                confirmLabel: 'Merry Christmas!',
+                showCancel: false
+            });
+        }
     } catch (e) {
         console.error('Claim reward failed:', e);
         await openGameDialog({
