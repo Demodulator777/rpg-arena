@@ -681,6 +681,7 @@ function describeAdminRewardPayload(payload) {
     if (payload.gems) parts.push(`${Number(payload.gems).toLocaleString()} gems`);
     if (payload.xp) parts.push(`${Number(payload.xp).toLocaleString()} XP`);
     if (payload.raidTokens) parts.push(`${Number(payload.raidTokens).toLocaleString()} Raid Tokens`);
+    if (payload.lootbox?.id) parts.push(`${Number(payload.lootbox.qty || 1)}x ${LOOT_BOXES.find(b => b.id === payload.lootbox.id)?.name || payload.lootbox.id}`);
     if (payload.material?.id && payload.material?.qty) parts.push(`${Number(payload.material.qty).toLocaleString()}x ${payload.material.id}`);
     return parts.length ? parts.join(' + ') : 'Message only';
 }
@@ -19085,6 +19086,7 @@ router.post('/messages/:id/claim-reward', auth, async (req, res) => {
         res.json({
             success: true,
             message: `Claimed: ${describeAdminRewardPayload(reward)}.`,
+            reward,
             character: await buildCharacterResponse(updatedChar, db)
         });
     } catch (e) {
