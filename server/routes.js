@@ -1688,6 +1688,36 @@ try { await db.execute({ sql: `INSERT OR IGNORE INTO server_settings (key, value
             await db.execute({ sql: `ALTER TABLE dungeon_room_instances ADD COLUMN created_at INTEGER DEFAULT NULL`, args: [] });
         } catch {}
 
+        // SQLite allows separate rows for a combat clear and a treasure claim in the
+        // same room. An older MySQL migration promoted the lookup columns into a
+        // UNIQUE key, which makes one of those writes fail with ER_DUP_ENTRY.
+        if (db.driver === 'mysql') {
+            try {
+                await db.execute({
+                    sql: 'ALTER TABLE dungeon_room_instances DROP INDEX `uniq_dungeon_room_instances_user_id_floor_number_room_index`',
+                    args: []
+                });
+                console.log('[DB] Removed obsolete unique dungeon-room index');
+            } catch (error) {
+                if (error?.code !== 'ER_CANT_DROP_FIELD_OR_KEY' && Number(error?.errno) !== 1091) {
+                    console.warn('[DB] Could not remove obsolete dungeon-room index:', error.message);
+                }
+            }
+            for (const [indexName, columns] of [
+                ['idx_dungeon_room_instances_user_room', 'user_id, floor_number, room_index'],
+                ['idx_dungeon_room_instances_char_room', 'char_id, floor_number, room_index']
+            ]) {
+                try {
+                    await db.execute({
+                        sql: `CREATE INDEX IF NOT EXISTS ${indexName} ON dungeon_room_instances(${columns})`,
+                        args: []
+                    });
+                } catch (error) {
+                    console.warn(`[DB] Could not create ${indexName}:`, error.message);
+                }
+            }
+        }
+
         // Skill tree migrations
         const { SKILL_TREE_MIGRATIONS } = require('./skills');
         for (const sql of SKILL_TREE_MIGRATIONS) {
@@ -21942,23 +21972,23 @@ router.post('/dungeon/room-clear', auth, async (req, res) => {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
                           SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?, session_id = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [now, char.id, floor, roomIndex, runKey, char.id, floor, roomIndex]
+                          WHERE id = ?`,
+                    args: [now, char.id, floor, roomIndex, runKey, existing.rows[0].id]
                 });
             } else if (hasCreatedAt) {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
                           SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [now, char.id, floor, roomIndex, char.id, floor, roomIndex]
+                          WHERE id = ?`,
+                    args: [now, char.id, floor, roomIndex, existing.rows[0].id]
                 });
             } else {
                 // No created_at column: treat as always re-clearable, but keep row present.
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
                           SET char_id = ?, floor_number = ?, room_index = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [char.id, floor, roomIndex, char.id, floor, roomIndex]
+                          WHERE id = ?`,
+                    args: [char.id, floor, roomIndex, existing.rows[0].id]
                 });
             }
 
@@ -21992,32 +22022,28 @@ router.post('/dungeon/room-clear', auth, async (req, res) => {
                 });
             }
         } catch (insertErr) {
-            const msg = String(insertErr?.message || '');
-            if (msg.includes('UNIQUE') || msg.includes('constraint')) {
-                if (hasCreatedAt && hasSessionId) {
-                    await db.execute({
-                        sql: `UPDATE dungeon_room_instances
-                              SET created_at = ?, char_id = ?, session_id = ?
-                              WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                        args: [now, char.id, runKey, char.id, floor, roomIndex]
-                    });
-                } else if (hasCreatedAt) {
-                    await db.execute({
-                        sql: `UPDATE dungeon_room_instances
-                              SET created_at = ?, char_id = ?
-                              WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                        args: [now, char.id, char.id, floor, roomIndex]
-                    });
-                } else {
-                    await db.execute({
-                        sql: `UPDATE dungeon_room_instances
-                              SET char_id = ?
-                              WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                        args: [char.id, char.id, floor, roomIndex]
-                    });
-                }
+            if (!isDuplicateKeyError(insertErr)) throw insertErr;
+            if (hasCreatedAt && hasSessionId) {
+                await db.execute({
+                    sql: `UPDATE dungeon_room_instances
+                          SET created_at = ?, char_id = ?, session_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [now, char.id, runKey, userId, floor, roomIndex]
+                });
+            } else if (hasCreatedAt) {
+                await db.execute({
+                    sql: `UPDATE dungeon_room_instances
+                          SET created_at = ?, char_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [now, char.id, userId, floor, roomIndex]
+                });
             } else {
-                throw insertErr;
+                await db.execute({
+                    sql: `UPDATE dungeon_room_instances
+                          SET char_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [char.id, userId, floor, roomIndex]
+                });
             }
         }
 
@@ -22086,9 +22112,9 @@ router.post('/dungeon/treasure-loot', auth, async (req, res) => {
             if (hasCreatedAt) {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
-                          SET created_at = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [now, char.id, floor, roomIndex]
+                          SET created_at = ?, char_id = ?${hasStatus ? ", status = 'treasure_looted'" : ''}
+                          WHERE id = ?`,
+                    args: [now, char.id, existing.rows[0].id]
                 });
             }
         } else {
@@ -22117,19 +22143,17 @@ router.post('/dungeon/treasure-loot', auth, async (req, res) => {
                     });
                 }
             } catch (insertErr) {
-                const msg = String(insertErr?.message || '');
-                if (msg.includes('UNIQUE') || msg.includes('constraint')) {
-                    if (hasCreatedAt) {
-                        await db.execute({
-                            sql: `UPDATE dungeon_room_instances
-                                  SET created_at = ?
-                                  WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                            args: [now, char.id, floor, roomIndex]
-                        });
-                    }
-                } else {
-                    throw insertErr;
-                }
+                if (!isDuplicateKeyError(insertErr)) throw insertErr;
+                await db.execute({
+                    sql: `UPDATE dungeon_room_instances
+                          SET ${hasCreatedAt ? 'created_at = ?, ' : ''}char_id = ?${hasStatus ? ", status = 'treasure_looted'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [
+                        ...(hasCreatedAt ? [now] : []),
+                        char.id,
+                        userId, floor, roomIndex
+                    ]
+                });
             }
         }
 
@@ -22712,6 +22736,18 @@ async function grantDungeonMinorLoot(db, charId, floor, monsterCount, rngState) 
     return { rngState, granted };
 }
 
+function isDuplicateKeyError(error) {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const errno = Number(error.errno || 0);
+    const message = String(error.message || error.sqlMessage || '');
+    return code === 'ER_DUP_ENTRY'
+        || errno === 1062
+        || /duplicate\s+entry/i.test(message)
+        || /\bunique\b/i.test(message)
+        || /\bconstraint\b/i.test(message);
+}
+
 async function claimDungeonRoomClearInternal(db, userId, char, floor, roomIndex, floorRunId) {
     const runKey = String(floorRunId || `${floor}_legacy`);
     const now = Date.now();
@@ -22737,7 +22773,7 @@ async function claimDungeonRoomClearInternal(db, userId, char, floor, roomIndex,
             : `SELECT id
                FROM dungeon_room_instances
                WHERE char_id = ? AND floor_number = ? AND room_index = ? ${hasStatus ? "AND status = 'cleared'" : ''}
-         LIMIT 1`,
+               LIMIT 1`,
         args: [char.id, floor, roomIndex]
     });
 
@@ -22753,23 +22789,23 @@ async function claimDungeonRoomClearInternal(db, userId, char, floor, roomIndex,
         if (hasCreatedAt && hasSessionId) {
             await db.execute({
                 sql: `UPDATE dungeon_room_instances
-                      SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?, session_id = ?
-                      WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                args: [now, char.id, floor, roomIndex, runKey, char.id, floor, roomIndex]
+                      SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?, session_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                      WHERE id = ?`,
+                args: [now, char.id, floor, roomIndex, runKey, existing.rows[0].id]
             });
         } else if (hasCreatedAt) {
             await db.execute({
                 sql: `UPDATE dungeon_room_instances
-                      SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?
-                      WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                args: [now, char.id, floor, roomIndex, char.id, floor, roomIndex]
+                      SET created_at = ?, char_id = ?, floor_number = ?, room_index = ?${hasStatus ? ", status = 'cleared'" : ''}
+                      WHERE id = ?`,
+                args: [now, char.id, floor, roomIndex, existing.rows[0].id]
             });
         } else {
             await db.execute({
                 sql: `UPDATE dungeon_room_instances
-                      SET char_id = ?, floor_number = ?, room_index = ?
-                      WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                args: [char.id, floor, roomIndex, char.id, floor, roomIndex]
+                      SET char_id = ?, floor_number = ?, room_index = ?${hasStatus ? ", status = 'cleared'" : ''}
+                      WHERE id = ?`,
+                args: [char.id, floor, roomIndex, existing.rows[0].id]
             });
         }
         return { cleared: false, recleared: true };
@@ -22800,28 +22836,27 @@ async function claimDungeonRoomClearInternal(db, userId, char, floor, roomIndex,
             });
         }
     } catch (insertErr) {
-        const msg = String(insertErr?.message || '');
-        if (msg.includes('UNIQUE') || msg.includes('constraint')) {
+        if (isDuplicateKeyError(insertErr)) {
             if (hasCreatedAt && hasSessionId) {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
-                          SET created_at = ?, char_id = ?, session_id = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [now, char.id, runKey, char.id, floor, roomIndex]
+                          SET created_at = ?, char_id = ?, session_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [now, char.id, runKey, userId, floor, roomIndex]
                 });
             } else if (hasCreatedAt) {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
-                          SET created_at = ?, char_id = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [now, char.id, char.id, floor, roomIndex]
+                          SET created_at = ?, char_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [now, char.id, userId, floor, roomIndex]
                 });
             } else {
                 await db.execute({
                     sql: `UPDATE dungeon_room_instances
-                          SET char_id = ?
-                          WHERE char_id = ? AND floor_number = ? AND room_index = ?`,
-                    args: [char.id, char.id, floor, roomIndex]
+                          SET char_id = ?${hasStatus ? ", status = 'cleared'" : ''}
+                          WHERE user_id = ? AND floor_number = ? AND room_index = ?`,
+                    args: [char.id, userId, floor, roomIndex]
                 });
             }
             return { cleared: false, recleared: true };
