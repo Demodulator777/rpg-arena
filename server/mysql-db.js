@@ -15,6 +15,15 @@ function parseBoolean(value, defaultValue = false) {
   return /^(1|true|yes|on)$/i.test(String(value));
 }
 
+// Traffic to these hosts never leaves the machine, so there is no network path an
+// attacker could sit on (the RSA public key exchange is only interceptable on the wire).
+function isLoopbackHost(host) {
+  const value = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!value) return true;
+  if (value === 'localhost' || value === '::1' || value === '0.0.0.0') return true;
+  return /^127\./.test(value);
+}
+
 function castNumericIdFields(field, next) {
   if (!field || !/(^|_)id$/i.test(String(field.name || ''))) return next();
   if (!['VAR_STRING', 'STRING', 'BLOB'].includes(field.type)) return next();
@@ -67,6 +76,11 @@ function buildConfig() {
     throw new Error('Set MYSQL_DATABASE or MYSQL_URL before starting with DB_DRIVER=mysql');
   }
 
+  // Unix socket: no TCP at all, so it is both faster and immune to the plaintext
+  // password-key exchange mysql2 blocks (it treats socketPath as a secure channel).
+  const socketPath = String(process.env.MYSQL_SOCKET_PATH || '').trim();
+  if (socketPath) config.socketPath = socketPath;
+
   if (parseBoolean(process.env.MYSQL_SSL, false)) {
     config.ssl = {
       rejectUnauthorized: parseBoolean(process.env.MYSQL_SSL_REJECT_UNAUTHORIZED, true)
@@ -74,6 +88,33 @@ function buildConfig() {
     if (process.env.MYSQL_SSL_CA) {
       config.ssl.ca = fs.readFileSync(process.env.MYSQL_SSL_CA, 'utf8');
     }
+  }
+
+  // MySQL 8 defaults accounts to caching_sha2_password, which needs the server's RSA
+  // public key to send the password over a plaintext connection. mysql2 refuses to
+  // fetch that key over TCP unless TLS, a unix socket, a pinned key, or an explicit
+  // opt-in is used (anyone on the network path could otherwise substitute a key and
+  // recover the password).
+  const pinnedKeyPath = String(process.env.MYSQL_SERVER_PUBLIC_KEY || '').trim();
+  if (pinnedKeyPath) {
+    config.serverPublicKey = fs.readFileSync(pinnedKeyPath, 'utf8');
+  }
+
+  const retrievalSetting = String(process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL || '').trim();
+  if (retrievalSetting) {
+    config.allowPublicKeyRetrieval = parseBoolean(retrievalSetting, false);
+  } else if (!config.ssl && !config.socketPath && !config.serverPublicKey && isLoopbackHost(config.host)) {
+    // Loopback only: nothing on the wire to intercept, so allow the key fetch instead
+    // of failing to start. Set MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=false to opt out.
+    config.allowPublicKeyRetrieval = true;
+  }
+
+  if (!config.ssl && !config.socketPath && !config.serverPublicKey && !config.allowPublicKeyRetrieval) {
+    console.warn(
+      `[mysql] Plaintext connection to ${config.host} without a pinned RSA key. ` +
+      'If the account uses caching_sha2_password, set MYSQL_SSL=true, MYSQL_SOCKET_PATH, ' +
+      'MYSQL_SERVER_PUBLIC_KEY, or MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true.'
+    );
   }
 
   return config;
@@ -537,7 +578,8 @@ async function getMysqlDb() {
   try {
     const [rows] = await pool.query('SELECT VERSION() AS version');
     version = rows[0] ? rows[0].version : '';
-    console.log(`Connected to MySQL ${config.host}:${config.port}/${config.database}` + (version ? ` (${version})` : ''));
+    const target = config.socketPath ? `socket ${config.socketPath}` : `${config.host}:${config.port}`;
+    console.log(`Connected to MySQL ${target}/${config.database}` + (version ? ` (${version})` : ''));
   } catch (error) {
     await pool.end().catch(() => {});
     pool = null;
@@ -558,5 +600,6 @@ async function getMysqlDb() {
 
 module.exports = {
   getMysqlDb,
+  buildConfig,
   translateSql
 };
