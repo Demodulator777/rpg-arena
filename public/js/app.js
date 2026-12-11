@@ -230,7 +230,14 @@ window._dismissOverlay = dismissOverlay;
 
 function tokenStorage() { return localStorage.getItem('rpg_remember_me') !== 'false' ? localStorage : sessionStorage; }
 function getToken() { return tokenStorage().getItem('rpg_token'); }
-function setToken(t) { tokenStorage().setItem('rpg_token', t); }
+function setToken(t) {
+    const s = tokenStorage();
+    s.setItem('rpg_token', t);
+    // Drop any stale copy: with "Keep me logged in" off the token lives in
+    // sessionStorage, and a leftover localStorage JWT would make same-origin
+    // pages (e.g. the admin panel) pick up a dead token.
+    (s === localStorage ? sessionStorage : localStorage).removeItem('rpg_token');
+}
 function getUsername() { return tokenStorage().getItem('rpg_username'); }
 function setUsername(u) { tokenStorage().setItem('rpg_username', u); }
 function clearTokenStorage() { tokenStorage().removeItem('rpg_token'); tokenStorage().removeItem('rpg_username'); sessionStorage.removeItem('rpg_token'); sessionStorage.removeItem('rpg_username'); }
@@ -16886,16 +16893,35 @@ function isChristmasGiftBoxReward(reward) {
     if (Array.isArray(reward.lootboxes)) boxes.push(...reward.lootboxes);
     return boxes.some(box => String(box?.id || '') === 'lootbox_christmas');
 }
+
+function inboxMessageReward(id) {
+    const buckets = window._inboxData && typeof window._inboxData === 'object'
+        ? Object.values(window._inboxData)
+        : [];
+    for (const list of buckets) {
+        if (!Array.isArray(list)) continue;
+        const msg = list.find(m => String(m.id) === String(id));
+        if (!msg) continue;
+        let reward = msg.reward_payload;
+        if (typeof reward === 'string') {
+            try { reward = JSON.parse(reward); } catch { reward = null; }
+        }
+        return reward && typeof reward === 'object' ? reward : null;
+    }
+    return null;
+}
+
 async function claimMessageReward(id) {
     try {
         const result = await api('POST', `/game/messages/${id}/claim-reward`);
+        const reward = result?.reward || inboxMessageReward(id);
         if (result?.character) {
             character = result.character;
             renderTopBar();
         }
         if (typeof loadInventory === 'function') loadInventory();
         loadInbox();
-        if (isChristmasGiftBoxReward(result?.reward)) {
+        if (isChristmasGiftBoxReward(reward)) {
             await openGameDialog({
                 title: '🎄 Christmas Gift',
                 message: 'Ho Ho Ho, you received a Christmas Gift Box, head to inventory, loot boxes to open it, Merry Christmas!',
