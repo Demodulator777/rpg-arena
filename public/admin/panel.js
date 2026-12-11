@@ -1,7 +1,77 @@
-var API = function(path) {
-    var token = localStorage.getItem('rpg_token');
-    return fetch('/api/game' + path, { headers: { 'Authorization': 'Bearer ' + token } }).then(function(r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
+// ── Panel session bootstrap ────────────────────────────────────────────────
+// The game client keeps its JWT in localStorage while "Keep me logged in" is on and
+// in sessionStorage when it is off, and it silently recovers a dead JWT by re-sending
+// the request WITHOUT an Authorization header so the server can fall back to the
+// httpOnly `rpg_refresh_token` cookie (the server then hands back a fresh JWT in the
+// `X-Auth-Token` response header).
+//
+// The panel used to read the token from localStorage only and never retried, so it
+// claimed "Not logged in" / HTTP 401 while the game itself stayed logged in — e.g.
+// after a token expired or a server-side session/secret change, when "Keep me logged
+// in" was off, or when the panel was opened on the other server's subdomain. Mirror
+// the game client's behaviour here.
+function panelToken() {
+    return localStorage.getItem('rpg_token') || sessionStorage.getItem('rpg_token');
+}
+function panelStoreToken(t) {
+    if (!t) return;
+    // Same storage the game client would have used, so both stay in sync.
+    var s = localStorage.getItem('rpg_remember_me') === 'false' ? sessionStorage : localStorage;
+    s.setItem('rpg_token', t);
+    // Drop the stale copy so the next request cannot pick up the dead JWT again.
+    (s === localStorage ? sessionStorage : localStorage).removeItem('rpg_token');
+}
+(function patchPanelFetch() {
+    var nativeFetch = window.fetch.bind(window);
+    window.fetch = function(url, opts) {
+        opts = opts || {};
+        var headers = {};
+        var src = opts.headers || {};
+        Object.keys(src).forEach(function(k) { headers[k] = src[k]; });
+        // A header built from a missing token ("Bearer null") always fails; drop it so
+        // the request can use the refresh cookie on the very first attempt.
+        ['Authorization', 'authorization'].forEach(function(k) {
+            if (headers[k] && /^Bearer\s*(null|undefined)?$/i.test(String(headers[k]).trim())) delete headers[k];
+        });
+        // Fill in whichever token the game actually holds (localStorage or sessionStorage).
+        if (!headers.Authorization && !headers.authorization) {
+            var t = panelToken();
+            if (t) headers.Authorization = 'Bearer ' + t;
+        }
+        var firstOpts = Object.assign({}, opts, { headers: headers });
+        return nativeFetch(url, firstOpts).then(function(res) {
+            if (res.status !== 401) return res;
+            // Retry once with no Authorization header: the server's refresh-cookie
+            // fallback can restore the session and re-issue a JWT.
+            var retryHeaders = {};
+            Object.keys(headers).forEach(function(k) {
+                if (k.toLowerCase() !== 'authorization') retryHeaders[k] = headers[k];
+            });
+            return nativeFetch(url, Object.assign({}, opts, { headers: retryHeaders }));
+        }).then(function(res) {
+            var fresh = res && res.headers ? res.headers.get('X-Auth-Token') : null;
+            if (fresh) panelStoreToken(fresh);
+            return res;
+        });
+    };
+})();
+
+var API = function(path, opts) {
+    opts = opts || {};
+    var headers = Object.assign({}, opts.headers || {});
+    var token = panelToken();
+    if (token && !headers.Authorization) headers['Authorization'] = 'Bearer ' + token;
+    var reqOpts = Object.assign({}, opts, { headers: headers });
+    return fetch('/api/game' + path, reqOpts).then(function(r) {
+        if (!r.ok) {
+            return r.text().then(function(text) {
+                var msg = 'HTTP ' + r.status;
+                try { var parsed = JSON.parse(text); if (parsed && parsed.error) msg = parsed.error; } catch (_) {}
+                var err = new Error(msg);
+                err.status = r.status;
+                throw err;
+            });
+        }
         return r.json();
     });
 };
@@ -34,14 +104,19 @@ function initAdminServerSwitcher() {
 }
 
 function init() {
-    var token = localStorage.getItem('rpg_token');
-    if (!token) { renderNoAccess('Not logged in.'); return; }
+    // Never bail out on a missing token: the httpOnly refresh cookie may still hold a
+    // live session (new tab, "Keep me logged in" off, or a different subdomain token).
+    // The fetch wrapper above retries cookie-only on 401 and stores the fresh JWT.
     API('/admin/check').then(function(check) {
         if (!check.isAdmin && !check.isModerator) { renderNoAccess('Access denied.'); return; }
         window._isAdmin = check.isAdmin;
         window._isModerator = check.isModerator;
         renderLayout();
     }).catch(function(e) {
+        if (e.status === 401 && !panelToken()) {
+            renderNoAccess('Not logged in on this server. Log in to the game on this subdomain, then reload this page.');
+            return;
+        }
         renderNoAccess('Failed to verify access: ' + e.message);
     });
 }
@@ -126,7 +201,7 @@ else if (name === 'settings') loadSettings();
 function loadAndroid() {
     var el = document.getElementById('tab-android');
     el.innerHTML = '<div class="loading">Loading applicants...</div>';
-    var tok = function() { return localStorage.getItem('rpg_token'); };
+    var tok = function() { return panelToken(); };
     fetch('/api/game/admin/android-applicants', { headers: { 'Authorization': 'Bearer ' + tok() } })
         .then(function(r) { return r.json(); })
         .then(function(list) {
@@ -184,7 +259,7 @@ function loadSettings() {
     var sbBtn = document.getElementById('sb-toggle-btn');
 
     function refreshSettings() {
-        fetch('/api/game/admin/settings', { headers: { 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') } })
+        fetch('/api/game/admin/settings', { headers: { 'Authorization': 'Bearer ' + panelToken() } })
             .then(function(r) { return r.json(); })
             .then(function(s) {
                 var on = !!s.spirit_beast_enabled;
@@ -198,7 +273,7 @@ function loadSettings() {
         var currentlyOn = sbTimer.textContent.indexOf('ON') !== -1;
         fetch('/api/game/admin/settings/spirit-beast', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
             body: JSON.stringify({ enabled: !currentlyOn })
         }).then(function(r) {
             if (!r.ok) { sbTimer.textContent = '❌ write failed'; sbTimer.style.color = '#e06060'; return; }
@@ -211,7 +286,7 @@ function loadSettings() {
 function loadDbAdmin() {
     var el = document.getElementById('tab-db');
     el.innerHTML = '<div class="loading">Loading database...</div>';
-    fetch('/api/db/tables', { headers: { 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') } })
+    fetch('/api/db/tables', { headers: { 'Authorization': 'Bearer ' + panelToken() } })
         .then(function(r) { return r.json(); })
         .then(function(tables) {
             el.innerHTML =
@@ -293,7 +368,7 @@ function runSql() {
     results.innerHTML = '<div class="loading">Running...</div>';
     fetch('/api/db/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ sql: sql })
     }).then(function(r) { return r.json(); }).then(function(res) {
         if (res.error) { results.innerHTML = '<div class="db-sql-error">' + esc(res.error) + '</div>'; return; }
@@ -332,7 +407,7 @@ function queryTable(table, page, filterOverride) {
     });
     fetch('/api/db/query', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ table: table, page: page, filter: filterVal })
     }).then(function(r) { return r.json(); }).then(function(res) {
         var data = res.rows;
@@ -470,7 +545,7 @@ function switchRowView(row) {
 function deleteRecord(table, id, page, key) {
     fetch('/api/db/delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ table: table, id: id, key: key })
     }).then(function(r) { return r.json(); }).then(function(res) {
         if (!res.success) alert('Failed to delete: ' + res.error);
@@ -481,7 +556,7 @@ function deleteRecord(table, id, page, key) {
 function saveCell(input) {
     return fetch('/api/db/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ table: input.dataset.table, field: input.dataset.field, value: input.value, id: input.dataset.id, key: input.dataset.key })
     }).then(function(r) { return r.json(); }).then(function(res) {
         if (!res.success) { alert('Failed to update: ' + res.error); throw new Error(res.error); }
@@ -725,7 +800,7 @@ document.addEventListener('click', function(e) {
 function esc(s) { if (!s) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
 function adminApi(method, path, body) {
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     var opts = { method: method, headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' } };
     if (body) opts.body = JSON.stringify(body);
     return fetch('/api' + path, opts).then(function(r) { return r.json(); });
@@ -926,10 +1001,7 @@ function loadBots() {
     var el = document.getElementById('tab-bots');
     el.innerHTML = '<div class="loading">Loading bots...</div>';
     API('/admin/bots').then(function(data) {
-        if (!data.length) {
-            el.innerHTML = '<p style="text-align:center;color:#6a6a70;padding:40px">No bot configs. Add one via the Database tab (bot_configs table).</p>';
-            return;
-        }
+        var _hasBots = data.length > 0;
         window._botPvpIgnore = window._botPvpIgnore || {};
         var rows = data.map(function(b) {
             window._botPvpIgnore[b.id] = b.pvpIgnore || [];
@@ -956,7 +1028,18 @@ function loadBots() {
         }).join('');
         el.innerHTML = '<div class="table-wrap"><table class="sortable"><thead><tr>' +
             '<th>Username</th><th>Class</th><th>Ver</th><th>Status</th><th>Lv</th><th>HP</th><th>Gold</th><th>Actions</th>' +
-            '</tr></thead><tbody id="bots-tbody">' + rows + '</tbody></table></div>';
+            '</tr></thead><tbody id="bots-tbody">' + rows + '</tbody></table></div>' +
+        '<div class="card-compact" style="margin-top:16px" id="v3-card">' +
+            '<h2 style="margin:0 0 8px">PvP-Only Bots (v3)</h2>' +
+            '<div id="v3-accounts"></div>' +
+            '<div style="margin:8px 0"><input id="v3-new-user" placeholder="username" style="background:#1a1a28;border:1px solid #3a3a4a;color:#e0dcd0;padding:4px 8px;border-radius:4px"> ' +
+                '<input id="v3-new-pass" type="password" placeholder="password" style="background:#1a1a28;border:1px solid #3a3a4a;color:#e0dcd0;padding:4px 8px;border-radius:4px"> ' +
+                '<button class="db-btn" id="v3-add-account">Add Account</button></div>' +
+            '<div id="v3-running"></div>' +
+            '<div style="margin-top:8px"><button class="db-btn" id="v3-refresh">Refresh</button></div>' +
+            '<div style="margin-top:8px"><textarea id="v3-logs" readonly style="width:100%;height:160px;background:#0f0f16;color:#c8c4b8;border:1px solid #2a2a35;border-radius:6px;padding:8px;font-family:monospace;font-size:11px"></textarea>' +
+                '<div style="margin-top:4px"><button class="db-btn" id="v3-logs-refresh">Refresh Logs</button></div></div>' +
+        '</div>';
 
         // Event delegation for CSP-safe bot actions (no inline onclick)
         document.getElementById('bots-tbody').addEventListener('click', function(e) {
@@ -970,6 +1053,99 @@ function loadBots() {
             else if (action === 'pvp-ignore') editBotPvpIgnore(id);
             else if (action === 'delete') deleteBot(id);
         });
+
+        function escV3(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+        function refreshV3Accounts() {
+            adminApi('GET', '/game/admin/bots/v3/accounts').then(function(accounts) {
+                var el = document.getElementById('v3-accounts');
+                if (!el) return;
+                if (!accounts.length) { el.innerHTML = '<p style="color:#6a6a70;padding:8px">No accounts. Add one above.</p>'; return; }
+                var html = '';
+                accounts.forEach(function(acc) {
+                    html += '<div style="margin:6px 0;padding:8px;border:1px solid #2a2a35;border-radius:6px">' +
+                        '<div style="font-weight:600;color:#f0e8d0">' + escV3(acc.username) + (acc.error ? ' <span style="color:#e06060">(' + escV3(acc.error) + ')</span>' : '') + '</div>';
+                    if (acc.characters && acc.characters.length) {
+                        html += '<table style="width:100%;margin-top:4px;font-size:12px"><thead><tr><th>Char</th><th>Class</th><th>Lv</th><th>Gold</th><th></th></tr></thead><tbody>';
+                        acc.characters.forEach(function(c) {
+                            html += '<tr><td>' + escV3(c.name) + '</td><td>' + escV3(c.class) + '</td><td>' + c.level + '</td><td>' + c.gold + '</td>' +
+                                '<td><button class="db-btn" data-v3-start="' + c.id + '">Start</button></td></tr>';
+                        });
+                        html += '</tbody></table>';
+                    } else {
+                        html += '<div style="color:#6a6a70;font-size:12px;margin-top:4px">No characters</div>';
+                    }
+                    html += '<div style="margin-top:4px"><button class="db-btn db-btn-del" data-v3-del-account="' + escV3(acc.username) + '">Remove Account</button></div>';
+                    html += '</div>';
+                });
+                el.innerHTML = html;
+                el.querySelectorAll('[data-v3-start]').forEach(function(btn) {
+                    btn.addEventListener('click', function() {
+                        var id = parseInt(btn.getAttribute('data-v3-start'));
+                        adminApi('POST', '/game/admin/bots/v3/start', { charId: id }).then(function(r) {
+                            if (r.error) { alert(r.error); return; }
+                            refreshV3Running();
+                        }).catch(function(e) { alert(e.message); });
+                    });
+                });
+                el.querySelectorAll('[data-v3-del-account]').forEach(function(btn) {
+                    btn.addEventListener('click', function() {
+                        if (!confirm('Remove account?')) return;
+                        var u = btn.getAttribute('data-v3-del-account');
+                        adminApi('DELETE', '/game/admin/bots/v3/accounts/' + encodeURIComponent(u)).then(function() { refreshV3Accounts(); }).catch(function(e) { alert(e.message); });
+                    });
+                });
+            }).catch(function(e) { document.getElementById('v3-accounts').innerHTML = '<p class="error">' + e.message + '</p>'; });
+        }
+
+        function refreshV3Running() {
+            adminApi('GET', '/game/admin/bots/v3/running').then(function(list) {
+                var el = document.getElementById('v3-running');
+                if (!el) return;
+                if (!list.length) { el.innerHTML = '<div style="color:#6a6a70;padding:8px">No bots running.</div>'; return; }
+                var html = '<h3 style="margin:8px 0 4px;font-size:13px;color:#d4c8a0">Running</h3><table style="width:100%;font-size:12px"><thead><tr><th>Name</th><th>Class</th><th>Lv</th><th>Battles</th><th>W/L</th><th>Gold</th><th></th></tr></thead><tbody>';
+                list.forEach(function(b) {
+                    html += '<tr><td>' + escV3(b.name) + '</td><td>' + escV3(b.class) + '</td><td>' + b.level + '</td><td>' + b.battles + '</td><td>' + b.wins + '/' + b.losses + '</td><td>' + b.gold + '</td>' +
+                        '<td><button class="db-btn db-btn-del" data-v3-stop="' + b.charId + '">Stop</button></td></tr>';
+                });
+                html += '</tbody></table>';
+                el.innerHTML = html;
+                el.querySelectorAll('[data-v3-stop]').forEach(function(btn) {
+                    btn.addEventListener('click', function() {
+                        var id = parseInt(btn.getAttribute('data-v3-stop'));
+                        adminApi('POST', '/game/admin/bots/v3/stop', { charId: id }).then(function() { refreshV3Running(); }).catch(function(e) { alert(e.message); });
+                    });
+                });
+            }).catch(function(e) { document.getElementById('v3-running').innerHTML = '<p class="error">' + e.message + '</p>'; });
+        }
+
+        function refreshV3Logs() {
+            adminApi('GET', '/game/admin/bots/v3/logs').then(function(r) {
+                var ta = document.getElementById('v3-logs');
+                if (ta) ta.value = (r.logs || []).join('\\n');
+            }).catch(function() {});
+        }
+
+        var v3Add = document.getElementById('v3-add-account');
+        if (v3Add) v3Add.addEventListener('click', function() {
+            var u = document.getElementById('v3-new-user').value.trim();
+            var p = document.getElementById('v3-new-pass').value;
+            if (!u || !p) { alert('username and password required'); return; }
+            adminApi('POST', '/game/admin/bots/v3/accounts', { username: u, password: p }).then(function(r) {
+                if (r.error) { alert(r.error); return; }
+                document.getElementById('v3-new-user').value = '';
+                document.getElementById('v3-new-pass').value = '';
+                refreshV3Accounts();
+            }).catch(function(e) { alert(e.message); });
+        });
+        var v3Refresh = document.getElementById('v3-refresh');
+        if (v3Refresh) v3Refresh.addEventListener('click', function() { refreshV3Accounts(); refreshV3Running(); });
+        var v3LogsRefresh = document.getElementById('v3-logs-refresh');
+        if (v3LogsRefresh) v3LogsRefresh.addEventListener('click', refreshV3Logs);
+
+        refreshV3Accounts();
+        refreshV3Running();
+        refreshV3Logs();
     }).catch(function(e) { el.innerHTML = '<p class="error">' + e.message + '</p>'; });
 }
 
@@ -1151,7 +1327,7 @@ function recomputeWeeklySquad() {
     if (!window.confirm('Recompute squad winners for this week and overwrite the stored Hall of Fame record? Rewards already sent are left as-is.')) return;
     fetch('/api/game/admin/weekly-squad-recompute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ week_start: weekTs })
     }).then(function(r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1260,7 +1436,7 @@ var botText = document.getElementById('bot-status-text');
     var botBtn = document.getElementById('bot-toggle-btn');
     var storyBoostText = document.getElementById('story-boost-status-text');
     var storyBoostBtn = document.getElementById('story-boost-toggle-btn');
-    var tok = function() { return localStorage.getItem('rpg_token'); };
+    var tok = function() { return panelToken(); };
 
     function refreshSettings() {
         fetch('/api/game/admin/settings', { headers: { 'Authorization': 'Bearer ' + tok() } }).then(function(r) { return r.json(); }).then(function(s) {
@@ -1347,7 +1523,7 @@ function pollConsole() {
 
 // ── Flagged Characters ───────────────────────────────────────────────
 function toggleConfirmed(charName, confirmed) {
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/flagged/' + encodeURIComponent(charName) + '/confirm', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
@@ -1372,7 +1548,7 @@ function loadFlagged() {
         '</div></div>' +
     '</div><div class="loading">Loading flagged characters...</div>';
 
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/flagged-characters', { headers: { 'Authorization': 'Bearer ' + token } })
         .then(function(r) { return r.json(); })
         .then(function(rows) {
@@ -1434,7 +1610,7 @@ function loadFlagged() {
                     var content = div ? div.querySelector('div') : null;
                     if (!content) return;
                     if (content.textContent === 'Loading events...' || content.classList.contains('loading')) {
-                        var token = localStorage.getItem('rpg_token');
+                        var token = panelToken();
                         fetch('/api/game/admin/flagged-events/' + encodeURIComponent(name), { headers: { 'Authorization': 'Bearer ' + token } })
                             .then(function(r) { return r.json(); })
                             .then(function(events) {
@@ -1461,7 +1637,7 @@ document.addEventListener('input', function(e) {
         var q = input.value.trim();
         var list = document.getElementById('scan-autocomplete-list');
         if (q.length < 1) { list.style.display = 'none'; return; }
-        var token = localStorage.getItem('rpg_token');
+        var token = panelToken();
         fetch('/api/game/admin/character-search?q=' + encodeURIComponent(q), { headers: { 'Authorization': 'Bearer ' + token } })
             .then(function(r) { return r.json(); })
             .then(function(names) {
@@ -1506,7 +1682,7 @@ document.addEventListener('click', function(e) {
     var charName = span.getAttribute('data-char');
     var current = span.getAttribute('data-enabled') === '1';
     var newEnabled = current ? 0 : 1;
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/toggle-character-scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
@@ -1534,7 +1710,7 @@ function scanCharacter() {
 function scanCharacterByName(name) {
     var status = document.getElementById('scan-status');
     status.textContent = 'Activating monitoring for ' + name + '...';
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/scan-character/' + encodeURIComponent(name), {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + token }
@@ -1564,7 +1740,7 @@ function scanCharacterByName(name) {
 function renderCharacterLogs(name) {
     var el = document.getElementById('tab-flagged');
     el.innerHTML = '<div class="loading">Loading logs for ' + esc(name) + '...</div>';
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/character-logs/' + encodeURIComponent(name), { headers: { 'Authorization': 'Bearer ' + token } })
         .then(function(r) { return r.json(); })
         .then(function(data) {
@@ -1630,7 +1806,7 @@ document.addEventListener('click', function(e) {
     e.preventDefault();
     var sel = document.getElementById('mod-user-select');
     if (!sel || !sel.value) return;
-    fetch('/api/game/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+localStorage.getItem('rpg_token')}, body:JSON.stringify({userId:parseInt(sel.value), moderator:true}) }).then(function(r) {
+    fetch('/api/game/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+panelToken()}, body:JSON.stringify({userId:parseInt(sel.value), moderator:true}) }).then(function(r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
     }).then(function() {
@@ -1645,7 +1821,7 @@ document.addEventListener('click', function(e) {
     var userId = parseInt(btn.getAttribute('data-user-id'));
     var username = btn.getAttribute('data-username');
     if (!confirm('Revoke moderator from ' + username + '?')) return;
-    fetch('/api/game/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+localStorage.getItem('rpg_token')}, body:JSON.stringify({userId:userId, moderator:false}) }).then(function(r) {
+    fetch('/api/game/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+panelToken()}, body:JSON.stringify({userId:userId, moderator:false}) }).then(function(r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
     }).then(function() {
@@ -1692,14 +1868,14 @@ function loadModerators() {
 function grantModerator() {
     var sel = document.getElementById('mod-user-select');
     if (!sel || !sel.value) return;
-    API('/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+localStorage.getItem('rpg_token')}, body:JSON.stringify({userId:parseInt(sel.value), moderator:true}) }).then(function() {
+    API('/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+panelToken()}, body:JSON.stringify({userId:parseInt(sel.value), moderator:true}) }).then(function() {
         loadModerators();
     }).catch(function(e) { alert('Error: ' + e.message); });
 }
 
 function revokeModerator(userId, username) {
     if (!confirm('Revoke moderator from ' + username + '?')) return;
-    API('/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+localStorage.getItem('rpg_token')}, body:JSON.stringify({userId:userId, moderator:false}) }).then(function() {
+    API('/admin/set-moderator', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+panelToken()}, body:JSON.stringify({userId:userId, moderator:false}) }).then(function() {
         loadModerators();
     }).catch(function(e) { alert('Error: ' + e.message); });
 }
@@ -1708,7 +1884,7 @@ function revokeModerator(userId, username) {
 function loadBans() {
     var el = document.getElementById('tab-bans');
     el.innerHTML = '<div class="loading">Loading users...</div>';
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     var headers = { 'Authorization': 'Bearer ' + token };
     fetch('/api/game/admin/users', { headers: headers })
         .then(function(r) { return r.json(); })
@@ -1796,7 +1972,7 @@ function applyBan(userId) {
     var level = parseInt(document.getElementById('ban-level').value);
     var reason = document.getElementById('ban-reason').value;
     var duration = parseInt(document.getElementById('ban-duration').value) || 60;
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/users/' + userId + '/ban', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
@@ -1810,7 +1986,7 @@ function applyBan(userId) {
 
 function unbanUser(userId) {
     if (!confirm('Unban this user?')) return;
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/users/' + userId + '/unban', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }
@@ -1824,7 +2000,7 @@ function unbanUser(userId) {
 function loadUsersByIp(ip) {
     var el = document.getElementById('tab-bans');
     el.innerHTML = '<div class="loading">Searching IP: ' + escHtml(ip) + '...</div>';
-    var token = localStorage.getItem('rpg_token');
+    var token = panelToken();
     fetch('/api/game/admin/users-by-ip?ip=' + encodeURIComponent(ip), { headers: { 'Authorization': 'Bearer ' + token } })
         .then(function(r) { return r.json(); })
         .then(function(users) {
@@ -1914,7 +2090,7 @@ function renderProfilePicReview() {
 window.reviewPic = function(id, approve) {
     fetch('/api/game/admin/profile-pic/review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify({ id: id, approve: approve })
     }).then(function() { renderProfilePicReview(); updatePendingBadge(); });
 };
@@ -1938,7 +2114,7 @@ function updatePendingBadge() {
 function voucherPost(path, body) {
     return fetch('/api/game' + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
         body: JSON.stringify(body || {})
     }).then(function(r) {
         return r.json().then(function(j) {
@@ -2356,7 +2532,7 @@ function loadRingForge() {
             rfStatus('Saving ' + ringId + '...', true);
             fetch('/api/game/admin/rings/save', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+                headers: { 'Authorization': 'Bearer ' + panelToken() },
                 body: fd
             }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
               .then(function (res) {
@@ -2411,7 +2587,7 @@ function loadRingForge() {
         if (!confirm('Delete ring asset ' + ringId + '.png?')) return;
         fetch('/api/game/admin/rings/delete', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') },
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() },
             body: JSON.stringify({ ringId: ringId })
         }).then(function (r) { return r.json(); }).then(function (d) {
             if (d.error) { rfStatus(d.error, false); return; }
@@ -2420,7 +2596,7 @@ function loadRingForge() {
         }).catch(function (err) { rfStatus('Delete error: ' + err.message, false); });
     }
     function loadRingLibrary() {
-        fetch('/api/game/admin/rings', { headers: { 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') } })
+        fetch('/api/game/admin/rings', { headers: { 'Authorization': 'Bearer ' + panelToken() } })
             .then(function (r) { return r.json(); })
             .then(function (d) { renderLibrary((d && d.rings) || []); })
             .catch(function () { document.getElementById('rf-lib').innerHTML = '<div class="rf-empty">Failed to load library.</div>'; });
@@ -2455,7 +2631,7 @@ function textMarkerInit() {
     var band = { cx: 0.5, cy: 0.5, r: 0.42, thickness: 0.07, startAngle: -2.6, endAngle: -0.5 };
     var centerDrag = null;
 
-    function auth() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('rpg_token') }; }
+    function auth() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + panelToken() }; }
 
     function status(msg, ok) {
         coordsEl.textContent = msg;
